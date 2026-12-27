@@ -31,6 +31,47 @@ class AirSwipeAccessibilityService : AccessibilityService() {
             "com.facebook.katana",
             "com.facebook.lite"
         )
+        private val SHORT_VIDEO_PACKAGES = TIKTOK_PACKAGES + setOf(
+            "com.google.android.youtube",
+            "com.instagram.android",
+            "com.facebook.katana",
+            "com.facebook.lite"
+        )
+        private val WEB_BROWSER_PACKAGES = setOf(
+            "com.android.chrome",
+            "com.chrome.beta",
+            "com.chrome.dev",
+            "com.chrome.canary",
+            "com.coccoc.trinhduyet",
+            "com.coccoc.trinhduyet.beta",
+            "com.sec.android.app.sbrowser",
+            "com.sec.android.app.sbrowser.beta",
+            "com.microsoft.emmx",
+            "com.microsoft.emmx.beta",
+            "com.brave.browser",
+            "com.brave.browser_beta",
+            "org.mozilla.firefox",
+            "org.mozilla.firefox_beta",
+            "org.mozilla.fenix",
+            "org.mozilla.focus",
+            "com.opera.browser",
+            "com.opera.mini.native",
+            "com.opera.gx",
+            "com.kiwibrowser.browser",
+            "com.vivaldi.browser",
+            "com.duckduckgo.mobile.android",
+            "mark.via.gp",
+            "mark.via",
+            "com.mycompany.app.soulbrowser",
+            "com.UCMobile.intl",
+            "com.android.browser",
+            "com.mi.globalbrowser",
+            "com.heytap.browser",
+            "com.coloros.browser",
+            "com.vivo.browser",
+            "com.huawei.browser",
+            "com.asus.browser"
+        )
         private val AD_BADGE_EXACT = setOf(
             "duoc tai tro",
             "sponsored",
@@ -157,7 +198,14 @@ class AirSwipeAccessibilityService : AccessibilityService() {
         val (w, h) = getScreenSize()
         if (w <= 0 || h <= 0) return false
 
-        val isTikTok = currentPackageName in TIKTOK_PACKAGES
+        val activePkg = rootInActiveWindow?.packageName?.toString()
+            ?.takeIf { it.isNotBlank() }
+            ?: currentPackageName
+        if (activePkg.isNotEmpty()) {
+            currentPackageName = activePkg
+        }
+
+        val isTikTok = activePkg in TIKTOK_PACKAGES
 
         // Optional setting: force left/right waves on TikTok into vertical next-video scroll
         val effectiveAction = if (
@@ -173,6 +221,18 @@ class AirSwipeAccessibilityService : AccessibilityService() {
 
         if (isTikTok && (effectiveAction == GestureAction.SWIPE_LEFT || effectiveAction == GestureAction.SWIPE_RIGHT)) {
             return handleTikTokHorizontalAction(effectiveAction, w, h)
+        }
+
+        if ((effectiveAction == GestureAction.SWIPE_UP || effectiveAction == GestureAction.SWIPE_DOWN) &&
+            isWebReadingScreen(activePkg, h)
+        ) {
+            // Precision zero-fling drag (~0.595h travel minus ~0.01h touch slop ≈ 0.585h net scroll)
+            // Leaves 1-2 lines of the previous viewport visible at top/bottom with zero momentum overshoot!
+            return if (effectiveAction == GestureAction.SWIPE_UP) {
+                performZeroFlingDrag(w * 0.50f, h * 0.76f, h * 0.165f)
+            } else {
+                performZeroFlingDrag(w * 0.50f, h * 0.20f, h * 0.795f)
+            }
         }
 
         return when (effectiveAction) {
@@ -671,6 +731,42 @@ class AirSwipeAccessibilityService : AccessibilityService() {
             .trim()
     }
 
+    private fun isWebReadingScreen(pkg: String, screenH: Int): Boolean {
+        if (pkg in SHORT_VIDEO_PACKAGES) return false
+        val lower = pkg.lowercase()
+        if (lower in WEB_BROWSER_PACKAGES ||
+            lower.contains("browser") ||
+            lower.contains("trinhduyet") ||
+            lower.contains("chrome") ||
+            lower.contains("firefox") ||
+            lower.contains("opera") ||
+            lower.contains("webview")
+        ) {
+            return true
+        }
+        val root = rootInActiveWindow ?: return false
+        return hasLargeWebView(root, screenH, intArrayOf(0))
+    }
+
+    private fun hasLargeWebView(
+        node: AccessibilityNodeInfo?,
+        screenH: Int,
+        visited: IntArray
+    ): Boolean {
+        if (node == null || visited[0] >= 120) return false
+        visited[0]++
+        val cls = node.className?.toString() ?: ""
+        if (cls.contains("WebView", ignoreCase = true) && node.isVisibleToUser) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            if (r.height() >= (screenH * 0.45f).toInt()) return true
+        }
+        for (i in 0 until node.childCount) {
+            if (hasLargeWebView(node.getChild(i), screenH, visited)) return true
+        }
+        return false
+    }
+
     private fun performSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long): Boolean {
         val path = Path().apply {
             moveTo(x1, y1)
@@ -679,6 +775,42 @@ class AirSwipeAccessibilityService : AccessibilityService() {
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         return dispatchGesture(gesture, null, null)
+    }
+
+    /**
+     * Drags smoothly from y1 to y2, then holds/brakes with a 1px micro-step over 140ms before lifting
+     * so VelocityTracker drops to ~7 px/s (far below Android's fling threshold), eliminating momentum overshoot.
+     */
+    private fun performZeroFlingDrag(
+        x: Float,
+        y1: Float,
+        y2: Float,
+        dragDurationMs: Long = 340L,
+        brakeDurationMs: Long = 140L
+    ): Boolean {
+        val dragPath = Path().apply {
+            moveTo(x, y1)
+            lineTo(x, y2)
+        }
+        val dragStroke = GestureDescription.StrokeDescription(dragPath, 0L, dragDurationMs, true)
+        val dragGesture = GestureDescription.Builder().addStroke(dragStroke).build()
+        val endDriftY = y2 + if (y2 < y1) -1f else 1f
+
+        return dispatchGesture(
+            dragGesture,
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    val brakePath = Path().apply {
+                        moveTo(x, y2)
+                        lineTo(x, endDriftY)
+                    }
+                    val brakeStroke = dragStroke.continueStroke(brakePath, 0L, brakeDurationMs, false)
+                    val brakeGesture = GestureDescription.Builder().addStroke(brakeStroke).build()
+                    dispatchGesture(brakeGesture, null, null)
+                }
+            },
+            null
+        )
     }
 
     private fun performSmoothHorizontalSwipe(
