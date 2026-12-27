@@ -622,28 +622,35 @@ class AirSwipeAccessibilityService : AccessibilityService() {
 
         val textNorm = normalize(node.text?.toString() ?: "")
         val descNorm = normalize(node.contentDescription?.toString() ?: "")
+        val needleWords = needle.split(" ").filter { it.isNotEmpty() }
 
-        val matchScore = when {
-            textNorm == needle || descNorm == needle -> 100
-            textNorm.split(" ").contains(needle) || descNorm.split(" ").contains(needle) -> 80
-            (textNorm.isNotEmpty() && textNorm.contains(needle)) ||
-                (descNorm.isNotEmpty() && descNorm.contains(needle)) -> 50
-            else -> 0
+        fun scoreField(field: String): Pair<Int, Int> {
+            if (field.isEmpty()) return 0 to 999
+            if (field == needle) return 100 to field.length
+            // Reject long paragraph captions/comments so "Tiếp"/"Trước" never clicks a video description
+            val maxAllowedLen = (needle.length + 22).coerceAtLeast(28)
+            if (field.length > maxAllowedLen) return 0 to field.length
+
+            val fieldWords = field.split(" ")
+            val allWordsMatch = needleWords.isNotEmpty() && needleWords.all { fieldWords.contains(it) }
+            if (allWordsMatch) return 85 to field.length
+            if (field.contains(needle)) return 55 to field.length
+            return 0 to field.length
         }
 
-        if (matchScore > 0) {
+        val (tScore, tLen) = scoreField(textNorm)
+        val (dScore, dLen) = scoreField(descNorm)
+        val (matchScore, labelLen) = if (tScore >= dScore) tScore to tLen else dScore to dLen
+
+        if (matchScore > 0 && node.isVisibleToUser) {
             val rect = Rect()
             node.getBoundsInScreen(rect)
             val validBounds = rect.width() > 8 && rect.height() > 8 &&
                 rect.centerX() in 0..screenW &&
                 rect.centerY() in 0..screenH
             if (validBounds) {
-                val labelLen = minOf(
-                    if (textNorm.isEmpty()) 999 else textNorm.length,
-                    if (descNorm.isEmpty()) 999 else descNorm.length
-                )
                 val clickableBonus = if (node.isClickable || node.parent?.isClickable == true) 25 else 0
-                val lengthPenalty = (labelLen - needle.length).coerceAtLeast(0).coerceAtMost(40)
+                val lengthPenalty = (labelLen - needle.length).coerceAtLeast(0).coerceAtMost(35)
                 onCandidate(rect, matchScore + clickableBonus - lengthPenalty)
             }
         }

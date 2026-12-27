@@ -53,6 +53,9 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         refreshUiState()
+        if (GestureBridge.isCameraRunning && hasMicPermission()) {
+            AirSwipeCameraService.refreshVoice(this)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -160,13 +163,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "AirSwipe v3.3"
+            text = "AirSwipe v3.4"
             textSize = 26f
             setTypeface(null, Typeface.BOLD)
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
         })
         root.addView(TextView(this).apply {
-            text = "Vẫy ✋ mượt & cân bằng • Chuyển tab TikTok chuẩn • Con trỏ ☝️→✊ • Like 👍 • V ✌️"
+            text = "Vẫy ✋ mượt • Giọng nói nhạy tức thì • Chuyển tab TikTok • Con trỏ ☝️→✊ • Like 👍"
             textSize = 13.5f
             setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
             setPadding(0, dp(2), 0, dp(14))
@@ -201,12 +204,11 @@ class MainActivity : AppCompatActivity() {
             card.addView(btnToggleService)
 
             card.addView(TextView(this).apply {
-                text = "Bộ cử chỉ v3.3 (tự cân bằng theo khoảng cách tay & chống nhận nhầm):\n" +
-                    "• Vẫy 4 hướng mượt mà: Xòe bàn tay ✋ vẫy thẳng Lên/Xuống/Trái/Phải (hoặc giữ nhẹ 0.17s để vẫy nhẹ), tự chống kích hoạt ngược khi thu tay về.\n" +
-                    "• Hất cổ tay lên: Úp/khum tay trong khung hình rồi hất mở lên ✋ để lướt bài tiếp (không bị nhạy nhầm khi mới đưa tay lên).\n" +
-                    "• TikTok thông minh: Vẫy phải sang Đã follow / Bạn bè, vẫy trái quay lại đúng Đề xuất (không bị bấm nhầm vào Avatar chủ kênh).\n" +
-                    "• Con trỏ Pointer: Giơ 1 ngón trỏ ☝️ giữ 0.3s để di chuột → Nắm tay ✊ hoặc chụm ngón để Click chuẩn không lệch tâm.\n" +
-                    "• Giơ ngón cái 👍 (Like): Thả tim • Giơ chữ V ✌️: Dừng/Phát • Ký hiệu 🤟: Khóa/Mở cử chỉ."
+                text = "Bộ cử chỉ & Giọng nói v3.4:\n" +
+                    "• Giọng nói siêu nhạy (không đứt quãng): Hô gọn \"Lên\", \"Xuống\", \"Trái\", \"Phải\", \"Tiếp\", \"Trước\", \"Dừng\", \"Tim\" hoặc rõ cụm \"Lướt lên/xuống\", \"Sang trái/phải\", \"Thả tim\", \"Bấm Đề xuất\", \"Click Bình luận\".\n" +
+                    "• Vẫy 4 hướng mượt mà: Xòe bàn tay ✋ vẫy thẳng Lên/Xuống/Trái/Phải (hoặc giữ nhẹ 0.17s để vẫy nhẹ), chống kích hoạt ngược khi thu tay.\n" +
+                    "• TikTok thông minh: Vẫy/hô phải sang Đã follow, vẫy/hô trái quay lại đúng Đề xuất (không mở nhầm Avatar chủ kênh).\n" +
+                    "• Con trỏ Pointer: Giơ ☝️ giữ 0.3s để di chuột → Nắm ✊ hoặc chụm ngón để Click • 👍 Like • ✌️ Dừng/Phát • 🤟 Khóa/Mở."
                 textSize = 12.5f
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
                 setPadding(0, dp(10), 0, 0)
@@ -372,6 +374,10 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Hãy bật quyền Trợ năng cho AirSwipe trước", Toast.LENGTH_LONG).show()
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             return
+        }
+        if (prefs.voiceControlEnabled && !hasMicPermission()) {
+            requestNeededRuntimePermissions()
+            Toast.makeText(this, "Hãy cấp thêm quyền Micro để dùng điều khiển giọng nói", Toast.LENGTH_LONG).show()
         }
         AirSwipeCameraService.start(this)
     }

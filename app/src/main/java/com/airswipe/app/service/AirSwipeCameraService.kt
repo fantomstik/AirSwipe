@@ -108,9 +108,21 @@ class AirSwipeCameraService : LifecycleService() {
             },
             onClickText = { targetText ->
                 if (prefs.vibrateEnabled) vibrateShort()
-                val ok = GestureBridge.dispatchClickByText(targetText)
-                if (prefs.showToastFeedback) {
-                    val msg = if (ok) "Click: $targetText" else "Không tìm thấy nút \"$targetText\""
+                val clicked = GestureBridge.dispatchClickByText(targetText)
+                if (!clicked && (targetText == "tiep" || targetText == "truoc")) {
+                    val fallbackAction = if (targetText == "tiep") {
+                        com.airswipe.app.data.GestureAction.SWIPE_UP
+                    } else {
+                        com.airswipe.app.data.GestureAction.SWIPE_DOWN
+                    }
+                    val label = if (targetText == "tiep") "Giọng nói: Tiếp" else "Giọng nói: Trước"
+                    val swiped = GestureBridge.dispatchAction(label, fallbackAction)
+                    if (prefs.showToastFeedback) {
+                        val msg = if (swiped) label else "$label (chưa bật Trợ năng)"
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    }
+                } else if (prefs.showToastFeedback) {
+                    val msg = if (clicked) "Click: $targetText" else "Không tìm thấy nút \"$targetText\""
                     Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 }
             }
@@ -422,7 +434,7 @@ class AirSwipeCameraService : LifecycleService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val title = if (GestureBridge.isPaused) "AirSwipe đang tạm dừng" else "AirSwipe v3.3 đang bật"
+        val title = if (GestureBridge.isPaused) "AirSwipe đang tạm dừng" else "AirSwipe v3.4 đang bật"
         val text = if (GestureBridge.isPaused) {
             "Camera & Mic đã giải phóng. Bấm Tiếp tục để dùng lại."
         } else {
