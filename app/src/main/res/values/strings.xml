@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AirSwipe</string>
+    <string name="tile_label">AirSwipe</string>
+    <string name="accessibility_service_description">Cho phép AirSwipe giả lập thao tác vuốt lên, xuống, trái, phải và chạm màn hình bằng cử chỉ tay không chạm.</string>
+</resources>

@@ -24,33 +24,18 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Unzip latest project zip
-        run: |
-          ZIP_FILE=$(ls -v *.zip | tail -n 1)
-          echo "Using zip: $ZIP_FILE"
-          rm -rf build_src
-          mkdir -p build_src
-          unzip -o "$ZIP_FILE" -d build_src
-          if [ -f build_src/settings.gradle.kts ]; then
-            echo "PROJECT_DIR=build_src" >> $GITHUB_ENV
-          else
-            SUBDIR=$(find build_src -maxdepth 2 -name "settings.gradle.kts" -exec dirname {} \; | head -n 1)
-            echo "PROJECT_DIR=$SUBDIR" >> $GITHUB_ENV
-          fi
-
       - name: Download MediaPipe Hand Landmarker model
         run: |
-          mkdir -p "$PROJECT_DIR/app/src/main/assets"
+          mkdir -p app/src/main/assets
           curl -fsSL "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" \
-            -o "$PROJECT_DIR/app/src/main/assets/hand_landmarker.task"
-          ls -lh "$PROJECT_DIR/app/src/main/assets/hand_landmarker.task"
+            -o app/src/main/assets/hand_landmarker.task
+          ls -lh app/src/main/assets/hand_landmarker.task
 
       - name: Build Debug APK
-        working-directory: ${{ env.PROJECT_DIR }}
         run: gradle assembleDebug --stacktrace
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: AirSwipe-debug-apk
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/debug/app-debug.apk
