@@ -30,7 +30,7 @@ class AppPreferences(context: Context) {
         set(value) = prefs.edit().putBoolean("auto_skip_ads_enabled", value).apply()
 
     var tiktokForceVerticalOnPhotoPosts: Boolean
-        get() = prefs.getBoolean("tiktok_force_vertical_photo", true)
+        get() = prefs.getBoolean("tiktok_force_vertical_photo", false)
         set(value) = prefs.edit().putBoolean("tiktok_force_vertical_photo", value).apply()
 
     var showToastFeedback: Boolean

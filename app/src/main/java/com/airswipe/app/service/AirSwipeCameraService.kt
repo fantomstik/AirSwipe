@@ -288,7 +288,7 @@ class AirSwipeCameraService : LifecycleService() {
         try {
             if (GestureBridge.isPaused) return
             val now = SystemClock.uptimeMillis()
-            val minIntervalMs = if (prefs.batterySaverMode) 100L else 65L
+            val minIntervalMs = if (prefs.batterySaverMode) 90L else 42L
             if (now - lastFrameProcessedMs < minIntervalMs) return
             lastFrameProcessedMs = now
 
@@ -422,7 +422,7 @@ class AirSwipeCameraService : LifecycleService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val title = if (GestureBridge.isPaused) "AirSwipe đang tạm dừng" else "AirSwipe v3.2 đang bật"
+        val title = if (GestureBridge.isPaused) "AirSwipe đang tạm dừng" else "AirSwipe v3.3 đang bật"
         val text = if (GestureBridge.isPaused) {
             "Camera & Mic đã giải phóng. Bấm Tiếp tục để dùng lại."
         } else {

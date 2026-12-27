@@ -17,6 +17,7 @@ import android.widget.Toast
 import com.airswipe.app.data.AppPreferences
 import com.airswipe.app.data.GestureAction
 import java.text.Normalizer
+import kotlin.math.abs
 
 class AirSwipeAccessibilityService : AccessibilityService() {
 
@@ -38,13 +39,42 @@ class AirSwipeAccessibilityService : AccessibilityService() {
             "paid partnership",
             "quan he doi tac tra phi"
         )
+
+        private val TIKTOK_FOR_YOU_TABS = setOf("de xuat", "for you")
+        private val TIKTOK_FOLLOWING_TABS = setOf("da follow", "dang follow", "following")
+        private val TIKTOK_FRIENDS_TABS = setOf("ban be", "friends")
+        private val TIKTOK_ANCHOR_TABS = TIKTOK_FOR_YOU_TABS + TIKTOK_FOLLOWING_TABS + TIKTOK_FRIENDS_TABS
+        private val TIKTOK_KNOWN_FEED_TABS = TIKTOK_ANCHOR_TABS + setOf(
+            "kham pha", "explore", "stem", "cua hang", "shop",
+            "cung thanh pho", "nearby", "am nhac", "music",
+            "tro choi", "gaming", "the thao", "sports", "thoi trang"
+        )
+        private val PHOTO_CAROUSEL_REGEX = Regex("^(\\d{1,2})\\s*/\\s*(\\d{1,2})$")
     }
+
+    private data class TikTokTopTab(
+        val norm: String,
+        val rect: Rect,
+        val isSelected: Boolean
+    )
+
+    private data class PhotoCarouselState(
+        val current: Int,
+        val total: Int
+    )
 
     private lateinit var prefs: AppPreferences
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastAdScanMs: Long = 0L
     private var lastAutoSkipMs: Long = 0L
     private var currentPackageName: String = ""
+    private var lastKnownTikTokFeedTab: String? = null
+    private var lastKnownTikTokTabUpdatedMs: Long = 0L
+
+    private fun rememberTikTokTab(norm: String) {
+        lastKnownTikTokFeedTab = norm
+        lastKnownTikTokTabUpdatedMs = SystemClock.uptimeMillis()
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -75,6 +105,14 @@ class AirSwipeAccessibilityService : AccessibilityService() {
         val pkg = event.packageName?.toString() ?: ""
         if (pkg.isNotEmpty()) {
             currentPackageName = pkg
+        }
+
+        // Track manual finger taps / selections on TikTok top feed tabs
+        if (currentPackageName in TIKTOK_PACKAGES &&
+            (event.eventType == AccessibilityEvent.TYPE_VIEW_SELECTED ||
+                event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED)
+        ) {
+            trackTikTokTabFromEvent(event)
         }
 
         // Auto-skip sponsored ads only when AirSwipe is actively running & user enabled the feature
@@ -119,12 +157,13 @@ class AirSwipeAccessibilityService : AccessibilityService() {
         val (w, h) = getScreenSize()
         if (w <= 0 || h <= 0) return false
 
-        // On TikTok, if user waves left/right on a multi-photo carousel post and enabled the option,
-        // convert it into a clean vertical swipe so it skips the whole post instead of flipping photos!
+        val isTikTok = currentPackageName in TIKTOK_PACKAGES
+
+        // Optional setting: force left/right waves on TikTok into vertical next-video scroll
         val effectiveAction = if (
             ::prefs.isInitialized &&
             prefs.tiktokForceVerticalOnPhotoPosts &&
-            currentPackageName in TIKTOK_PACKAGES &&
+            isTikTok &&
             (action == GestureAction.SWIPE_LEFT || action == GestureAction.SWIPE_RIGHT)
         ) {
             GestureAction.SWIPE_UP
@@ -132,16 +171,378 @@ class AirSwipeAccessibilityService : AccessibilityService() {
             action
         }
 
+        if (isTikTok && (effectiveAction == GestureAction.SWIPE_LEFT || effectiveAction == GestureAction.SWIPE_RIGHT)) {
+            return handleTikTokHorizontalAction(effectiveAction, w, h)
+        }
+
         return when (effectiveAction) {
             // Strictly vertical long stroke along x=0.42w (avoids right-side like/comment buttons & bypasses TikTok photo carousels)
             GestureAction.SWIPE_UP -> performSwipe(w * 0.42f, h * 0.76f, w * 0.42f, h * 0.18f, 210L)
             GestureAction.SWIPE_DOWN -> performSwipe(w * 0.42f, h * 0.24f, w * 0.42f, h * 0.78f, 210L)
-            GestureAction.SWIPE_LEFT -> performSwipe(w * 0.80f, h * 0.5f, w * 0.20f, h * 0.5f, 180L)
-            GestureAction.SWIPE_RIGHT -> performSwipe(w * 0.20f, h * 0.5f, w * 0.80f, h * 0.5f, 180L)
+            // Safe horizontal coordinates away from right-edge floating action rails
+            GestureAction.SWIPE_LEFT -> performSmoothHorizontalSwipe(w * 0.75f, w * 0.20f, h * 0.42f, 210L)
+            GestureAction.SWIPE_RIGHT -> performSmoothHorizontalSwipe(w * 0.20f, w * 0.75f, h * 0.42f, 210L)
             GestureAction.TAP_CENTER -> performTapAt(w * 0.5f, h * 0.5f)
             GestureAction.DOUBLE_TAP_CENTER -> performDoubleTap(w * 0.5f, h * 0.5f)
             GestureAction.BACK, GestureAction.NONE, GestureAction.TOGGLE_LOCK -> true
         }
+    }
+
+    /**
+     * Handles horizontal navigation on TikTok so swiping right to "Đã follow" / "Bạn bè"
+     * and swiping left back to "Đề xuất" switches top tabs cleanly instead of accidentally
+     * hitting the creator avatar or opening the Creator Profile drawer.
+     */
+    private fun handleTikTokHorizontalAction(action: GestureAction, w: Int, h: Int): Boolean {
+        val roots = collectWindowRoots()
+        val carousel = roots.firstNotNullOfOrNull { findPhotoCarouselState(it, w, h) }
+
+        // 1. If viewing a multi-photo slideshow post (e.g. "1/5"), flip photos in the safe upper-center zone
+        if (carousel != null) {
+            if (action == GestureAction.SWIPE_LEFT && carousel.current < carousel.total) {
+                return performSmoothHorizontalSwipe(w * 0.68f, w * 0.18f, h * 0.33f, 220L)
+            }
+            if (action == GestureAction.SWIPE_RIGHT && carousel.current > 1) {
+                return performSmoothHorizontalSwipe(w * 0.18f, w * 0.68f, h * 0.33f, 220L)
+            }
+        }
+
+        // 2. Check if TikTok Home Feed top-tab bar (Bạn bè | Đã follow | Đề xuất) is visible
+        val tabs = findTikTokTopTabs(roots, w, h)
+        if (tabs.size >= 2) {
+            val activeIdx = resolveActiveTikTokTabIndex(tabs, roots, w, h)
+
+            if (action == GestureAction.SWIPE_RIGHT) {
+                // Move one tab to the LEFT (e.g. Đề xuất -> Đã follow -> Bạn bè)
+                val fromIdx = if (activeIdx >= 0) {
+                    activeIdx
+                } else {
+                    tabs.indexOfLast { it.norm in TIKTOK_FOR_YOU_TABS }.takeIf { it >= 0 } ?: tabs.lastIndex
+                }
+                if (fromIdx > 0) {
+                    val target = tabs[fromIdx - 1]
+                    rememberTikTokTab(target.norm)
+                    return performTapAt(target.rect.exactCenterX(), target.rect.exactCenterY())
+                }
+                return performSmoothHorizontalSwipe(w * 0.18f, w * 0.74f, h * 0.32f, 220L)
+            } else {
+                // action == SWIPE_LEFT: Move one tab to the RIGHT (e.g. Bạn bè -> Đã follow -> Đề xuất)
+                // Tapping the tab directly guarantees TikTok switches back to "Đề xuất" and NEVER opens Creator Profile!
+                if (activeIdx in 0 until tabs.lastIndex) {
+                    val target = tabs[activeIdx + 1]
+                    rememberTikTokTab(target.norm)
+                    return performTapAt(target.rect.exactCenterX(), target.rect.exactCenterY())
+                }
+                if (activeIdx == -1) {
+                    val forYouTab = tabs.firstOrNull { it.norm in TIKTOK_FOR_YOU_TABS } ?: tabs.last()
+                    rememberTikTokTab(forYouTab.norm)
+                    return performTapAt(forYouTab.rect.exactCenterX(), forYouTab.rect.exactCenterY())
+                }
+                // Already confirmed on the rightmost tab ("Đề xuất"): swipe in safe upper-left-center zone away from avatar
+                return performSmoothHorizontalSwipe(w * 0.66f, w * 0.18f, h * 0.32f, 220L)
+            }
+        }
+
+        // 3. Not on Home Feed (e.g. inside a Creator Profile page): swipe cleanly at y=0.33h away from right-side buttons
+        return if (action == GestureAction.SWIPE_RIGHT) {
+            performSmoothHorizontalSwipe(w * 0.14f, w * 0.80f, h * 0.33f, 220L)
+        } else {
+            performSmoothHorizontalSwipe(w * 0.68f, w * 0.18f, h * 0.33f, 220L)
+        }
+    }
+
+    private fun trackTikTokTabFromEvent(event: AccessibilityEvent) {
+        val texts = mutableListOf<String>()
+        event.text?.forEach { if (it != null) texts.add(it.toString()) }
+        event.contentDescription?.let { texts.add(it.toString()) }
+
+        for (raw in texts) {
+            val norm = normalize(raw)
+            if (norm in TIKTOK_KNOWN_FEED_TABS) {
+                val src = try { event.source } catch (_: Exception) { null }
+                if (src != null) {
+                    val r = Rect()
+                    src.getBoundsInScreen(r)
+                    val (_, h) = getScreenSize()
+                    if (h > 0 && r.centerY() !in (h * 0.03f).toInt()..(h * 0.16f).toInt()) {
+                        continue
+                    }
+                }
+                rememberTikTokTab(norm)
+                return
+            }
+        }
+    }
+
+    private fun collectWindowRoots(): List<AccessibilityNodeInfo> {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        rootInActiveWindow?.let { roots.add(it) }
+        try {
+            for (win in windows) {
+                win.root?.let { r ->
+                    if (roots.none { it == r }) roots.add(r)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return roots
+    }
+
+    private fun findTikTokTopTabs(
+        roots: List<AccessibilityNodeInfo>,
+        w: Int,
+        h: Int
+    ): List<TikTokTopTab> {
+        val rawCandidates = mutableListOf<TikTokTopTab>()
+        val minX = (w * 0.13f).toInt()
+        val maxX = (w * 0.87f).toInt()
+        val minY = (h * 0.035f).toInt()
+        val maxY = (h * 0.138f).toInt()
+
+        fun scan(node: AccessibilityNodeInfo?) {
+            if (node == null) return
+            val label = (node.text?.toString()?.takeIf { it.isNotBlank() }
+                ?: node.contentDescription?.toString()?.takeIf { it.isNotBlank() })?.trim()
+            if (label != null && label.length in 2..22) {
+                val norm = normalize(label)
+                if (norm.length in 2..22 && norm.any { it in 'a'..'z' }) {
+                    val rect = Rect()
+                    node.getBoundsInScreen(rect)
+                    if (rect.width() in (w * 0.05f).toInt()..(w * 0.42f).toInt() &&
+                        rect.height() in (h * 0.014f).toInt()..(h * 0.10f).toInt() &&
+                        rect.centerX() in minX..maxX &&
+                        rect.centerY() in minY..maxY
+                    ) {
+                        rawCandidates.add(
+                            TikTokTopTab(
+                                norm = norm,
+                                rect = Rect(rect),
+                                isSelected = isNodeOrTabHierarchySelected(node, w)
+                            )
+                        )
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                scan(node.getChild(i))
+            }
+        }
+
+        roots.forEach { scan(it) }
+        if (rawCandidates.isEmpty()) return emptyList()
+
+        // Must contain at least one known TikTok Home Feed anchor tab ("Đề xuất" / "Đã follow" / "Bạn bè")
+        val anchor = rawCandidates.firstOrNull { it.norm in TIKTOK_FOR_YOU_TABS }
+            ?: rawCandidates.firstOrNull { it.norm in TIKTOK_FOLLOWING_TABS }
+            ?: rawCandidates.firstOrNull { it.norm in TIKTOK_FRIENDS_TABS }
+            ?: return emptyList()
+
+        val rowY = anchor.rect.centerY()
+        val maxRowDeltaY = (h * 0.025f).toInt().coerceAtLeast(18)
+        val sameRow = rawCandidates
+            .filter { abs(it.rect.centerY() - rowY) <= maxRowDeltaY }
+            .sortedBy { it.rect.centerX() }
+
+        // Deduplicate parent/child nodes representing the same tab
+        val merged = mutableListOf<TikTokTopTab>()
+        val minTabSpacingX = (w * 0.065f).toInt().coerceAtLeast(24)
+        for (cand in sameRow) {
+            val existingIdx = merged.indexOfFirst {
+                it.norm == cand.norm || abs(it.rect.centerX() - cand.rect.centerX()) < minTabSpacingX
+            }
+            if (existingIdx < 0) {
+                merged.add(cand)
+            } else {
+                val prev = merged[existingIdx]
+                val preferCand = (cand.norm in TIKTOK_KNOWN_FEED_TABS && prev.norm !in TIKTOK_KNOWN_FEED_TABS) ||
+                    (cand.rect.width() < prev.rect.width() && cand.norm == prev.norm)
+                merged[existingIdx] = TikTokTopTab(
+                    norm = if (preferCand) cand.norm else prev.norm,
+                    rect = if (preferCand) cand.rect else prev.rect,
+                    isSelected = prev.isSelected || cand.isSelected
+                )
+            }
+        }
+        return merged.sortedBy { it.rect.centerX() }
+    }
+
+    private fun resolveActiveTikTokTabIndex(
+        tabs: List<TikTokTopTab>,
+        roots: List<AccessibilityNodeInfo>,
+        w: Int,
+        h: Int
+    ): Int {
+        // 1. Direct Accessibility selection state
+        val selectedIndices = tabs.indices.filter { tabs[it].isSelected }
+        if (selectedIndices.size == 1) {
+            val idx = selectedIndices[0]
+            rememberTikTokTab(tabs[idx].norm)
+            return idx
+        }
+
+        // 2. Thin underline indicator bar directly beneath active tab
+        val rowBottom = tabs.maxOf { it.rect.bottom }
+        val rowCenterY = tabs.map { it.rect.centerY() }.average().toInt()
+        val indicatorX = findUnderlineIndicatorCenterX(roots, w, h, rowCenterY, rowBottom)
+        if (indicatorX != null) {
+            val idx = tabs.indices.minByOrNull { abs(tabs[it].rect.centerX() - indicatorX) } ?: -1
+            if (idx >= 0 && abs(tabs[idx].rect.centerX() - indicatorX) <= (w * 0.09f).toInt()) {
+                rememberTikTokTab(tabs[idx].norm)
+                return idx
+            }
+        }
+
+        // 3. "Nhật ký" / "Stories" pill below top bar only appears on Following / Friends tabs, never on "Đề xuất"
+        if (hasStoriesDropdownPill(roots, w, h)) {
+            val memIdx = lastKnownTikTokFeedTab?.let { mem ->
+                tabs.indexOfFirst { it.norm == mem && it.norm !in TIKTOK_FOR_YOU_TABS }
+            } ?: -1
+            if (memIdx >= 0) return memIdx
+
+            val followIdx = tabs.indexOfFirst { it.norm in TIKTOK_FOLLOWING_TABS }
+            if (followIdx >= 0) {
+                rememberTikTokTab(tabs[followIdx].norm)
+                return followIdx
+            }
+        }
+
+        // 4. Tracked tab memory from previous swipes / tab selection events
+        val remembered = lastKnownTikTokFeedTab
+        if (remembered != null) {
+            val ageMs = SystemClock.uptimeMillis() - lastKnownTikTokTabUpdatedMs
+            val stillFresh = remembered !in TIKTOK_FOR_YOU_TABS || ageMs <= 15_000L
+            if (stillFresh) {
+                val memIdx = tabs.indexOfFirst { it.norm == remembered }
+                if (memIdx >= 0) return memIdx
+            }
+        }
+
+        return -1
+    }
+
+    private fun isNodeOrTabHierarchySelected(node: AccessibilityNodeInfo, screenW: Int): Boolean {
+        fun checkSingle(n: AccessibilityNodeInfo?): Boolean {
+            if (n == null) return false
+            if (n.isSelected || n.isChecked) return true
+            if (n.actionList.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_SELECTION.id }) {
+                return true
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val sd = normalize(n.stateDescription?.toString() ?: "")
+                if (sd.contains("select") || sd.contains("da chon")) return true
+            }
+            return false
+        }
+
+        if (checkSingle(node)) return true
+        for (i in 0 until node.childCount) {
+            if (checkSingle(node.getChild(i))) return true
+        }
+        var p = node.parent
+        var depth = 0
+        while (p != null && depth < 2) {
+            val pr = Rect()
+            p.getBoundsInScreen(pr)
+            if (pr.width() > (screenW * 0.45f).toInt()) break
+            if (checkSingle(p)) return true
+            p = p.parent
+            depth++
+        }
+        return false
+    }
+
+    private fun findUnderlineIndicatorCenterX(
+        roots: List<AccessibilityNodeInfo>,
+        w: Int,
+        h: Int,
+        rowCenterY: Int,
+        rowBottom: Int
+    ): Int? {
+        var foundX: Int? = null
+        val minW = (w * 0.03f).toInt().coerceAtLeast(12)
+        val maxW = (w * 0.20f).toInt()
+        val maxH = (h * 0.015f).toInt().coerceAtLeast(14)
+        val minTop = rowCenterY
+        val maxBottom = rowBottom + (h * 0.035f).toInt()
+
+        fun scan(node: AccessibilityNodeInfo?) {
+            if (node == null || foundX != null) return
+            val hasText = !node.text.isNullOrBlank() || !node.contentDescription.isNullOrBlank()
+            if (!hasText && node.childCount == 0) {
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                if (r.width() in minW..maxW &&
+                    r.height() in 1..maxH &&
+                    r.top >= minTop &&
+                    r.bottom <= maxBottom &&
+                    r.centerX() in (w * 0.14f).toInt()..(w * 0.86f).toInt()
+                ) {
+                    foundX = r.centerX()
+                    return
+                }
+            }
+            for (i in 0 until node.childCount) {
+                scan(node.getChild(i))
+            }
+        }
+
+        roots.forEach { scan(it) }
+        return foundX
+    }
+
+    private fun hasStoriesDropdownPill(
+        roots: List<AccessibilityNodeInfo>,
+        w: Int,
+        h: Int
+    ): Boolean {
+        fun scan(node: AccessibilityNodeInfo?): Boolean {
+            if (node == null) return false
+            val norm = normalize(node.text?.toString() ?: node.contentDescription?.toString() ?: "")
+            if (norm == "nhat ky" || norm == "stories") {
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                if (r.centerY() in (h * 0.10f).toInt()..(h * 0.21f).toInt() &&
+                    r.centerX() in (w * 0.20f).toInt()..(w * 0.80f).toInt()
+                ) {
+                    return true
+                }
+            }
+            for (i in 0 until node.childCount) {
+                if (scan(node.getChild(i))) return true
+            }
+            return false
+        }
+        return roots.any { scan(it) }
+    }
+
+    private fun findPhotoCarouselState(
+        node: AccessibilityNodeInfo?,
+        w: Int,
+        h: Int
+    ): PhotoCarouselState? {
+        if (node == null) return null
+        val raw = node.text?.toString()?.trim() ?: ""
+        if (raw.length in 3..7) {
+            val m = PHOTO_CAROUSEL_REGEX.matchEntire(raw)
+            if (m != null) {
+                val cur = m.groupValues[1].toIntOrNull() ?: 0
+                val tot = m.groupValues[2].toIntOrNull() ?: 0
+                if (tot in 2..35 && cur in 1..tot) {
+                    val r = Rect()
+                    node.getBoundsInScreen(r)
+                    if (r.width() > 8 && r.height() > 8 &&
+                        r.centerX() in (w * 0.04f).toInt()..(w * 0.96f).toInt() &&
+                        r.centerY() in (h * 0.14f).toInt()..(h * 0.86f).toInt()
+                    ) {
+                        return PhotoCarouselState(cur, tot)
+                    }
+                }
+            }
+        }
+        for (i in 0 until node.childCount) {
+            findPhotoCarouselState(node.getChild(i), w, h)?.let { return it }
+        }
+        return null
     }
 
     fun performTapAt(x: Float, y: Float): Boolean {
@@ -156,16 +557,7 @@ class AirSwipeAccessibilityService : AccessibilityService() {
         if (needle.isEmpty()) return false
 
         val (screenW, screenH) = getScreenSize()
-        val roots = mutableListOf<AccessibilityNodeInfo>()
-        rootInActiveWindow?.let { roots.add(it) }
-        try {
-            for (win in windows) {
-                win.root?.let { r ->
-                    if (roots.none { it == r }) roots.add(r)
-                }
-            }
-        } catch (_: Exception) {
-        }
+        val roots = collectWindowRoots()
 
         var bestRect: Rect? = null
         var bestScore = -1
@@ -276,6 +668,24 @@ class AirSwipeAccessibilityService : AccessibilityService() {
         val path = Path().apply {
             moveTo(x1, y1)
             lineTo(x2, y2)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    private fun performSmoothHorizontalSwipe(
+        x1: Float,
+        x2: Float,
+        y: Float,
+        durationMs: Long
+    ): Boolean {
+        val dx = x2 - x1
+        val path = Path().apply {
+            moveTo(x1, y)
+            lineTo(x1 + dx * 0.12f, y)
+            lineTo(x1 + dx * 0.55f, y)
+            lineTo(x2, y)
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()

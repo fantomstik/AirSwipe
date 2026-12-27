@@ -22,7 +22,8 @@ class GestureDetectorEngine {
         val palmY: Float,
         val tipX: Float,
         val tipY: Float,
-        val relTipY: Float // tipY - wristY: positive = fingers pointing down, negative = fingers pointing up
+        val relTipY: Float, // tipY - wristY: positive = fingers below wrist, negative = fingers above wrist
+        val palmSize: Float
     )
 
     private enum class HandPose {
@@ -37,43 +38,72 @@ class GestureDetectorEngine {
 
     private var lastHandSeenMs: Long = 0L
     private var lastTriggerTimeMs: Long = 0L
+    private var lastSwipeGesture: GestureType? = null
+    private var lastSwipeTimeMs: Long = 0L
 
-    // Natural Wrist-Flick UP history (tracks fingertips relative to wrist -> matches user's exact flick-up video!)
+    // Light EMA landmark smoothing to eliminate 320x240 pixel jitter without adding lag
+    private var hasSmoothed: Boolean = false
+    private var smoothPalmX: Float = 0f
+    private var smoothPalmY: Float = 0f
+    private var smoothTipX: Float = 0f
+    private var smoothTipY: Float = 0f
+
+    // In-frame Wrist-Flick UP history
     private val flickSamples = ArrayDeque<HandSample>()
 
-    // Armed Palm Swipe state machine (✋ hold 200ms -> 4-way wave, with anti-drop-down protection)
+    // Direct continuous Open-Palm sweep history (allows natural wave without freezing still first)
+    private val directPalmSamples = ArrayDeque<HandSample>()
+    private var openPalmStreak: Int = 0
+    private var palmBridgeDropped: Int = 0
+
+    // Armed Palm Swipe state machine (✋ hold ~165ms -> effortless 4-way micro-wave)
     private var palmHoldStartMs: Long = 0L
     private var palmAnchorX: Float = 0f
     private var palmAnchorY: Float = 0f
     private var swipeArmed: Boolean = false
     private var swipeArmedAtMs: Long = 0L
-    private var waitingSwipeRelease: Boolean = false
+    private var armedDisarmStreak: Int = 0
+    private var waitingSwipeSettle: Boolean = false
     private val swipeSamples = ArrayDeque<HandSample>()
 
-    // Pointer Mode state machine (☝️ hold 380ms to show & move, ✊ to click, ✋ or drop hand to hide)
+    // Pointer Mode state machine (☝️ hold 320ms to show & move, ✊/pinch to click, ✋ to hide)
     private var pointerActive: Boolean = false
     private var pointHoldStartMs: Long = 0L
+    private var pointGraceUntilMs: Long = 0L
     private var pointAnchorX: Float = 0f
     private var pointAnchorY: Float = 0f
     private var pointerClickArmed: Boolean = true
     private var pointerLastClickMs: Long = 0L
+    private var pointerExitPalmStreak: Int = 0
 
-    // Static pose state machine (👍 Double Click, ✌️ Click, 🤟 Lock)
+    // Static pose state machine with glitch-grace hysteresis & anti-repeat lock (👍, ✌️, 🤟)
     private var currentStaticPose: HandPose = HandPose.UNKNOWN
     private var staticPoseStartMs: Long = 0L
+    private var staticPoseLastSeenMs: Long = 0L
     private var staticAnchorX: Float = 0f
     private var staticAnchorY: Float = 0f
-    private var staticPoseConsumed: Boolean = false
+    private var consumedStaticPose: HandPose = HandPose.UNKNOWN
+    private var consumedPoseReleasedSinceMs: Long = 0L
 
     fun reset() {
+        hasSmoothed = false
         flickSamples.clear()
+        directPalmSamples.clear()
+        openPalmStreak = 0
+        palmBridgeDropped = 0
         palmHoldStartMs = 0L
         swipeArmed = false
-        waitingSwipeRelease = false
+        armedDisarmStreak = 0
+        waitingSwipeSettle = false
         swipeSamples.clear()
         pointerActive = false
         pointHoldStartMs = 0L
+        pointGraceUntilMs = 0L
         pointerClickArmed = true
+        pointerExitPalmStreak = 0
+        lastSwipeGesture = null
+        consumedStaticPose = HandPose.UNKNOWN
+        consumedPoseReleasedSinceMs = 0L
         resetStaticPose()
     }
 
@@ -90,19 +120,25 @@ class GestureDetectorEngine {
         val hands = result.landmarks()
 
         if (hands.isEmpty()) {
-            if (timestampMs - lastHandSeenMs > 200L) {
+            val missingMs = timestampMs - lastHandSeenMs
+            if (missingMs > 220L) {
+                hasSmoothed = false
                 if (swipeArmed) {
                     swipeArmed = false
                     events.add(EngineEvent.SwipeArmedChanged(false))
                 }
                 flickSamples.clear()
+                directPalmSamples.clear()
+                openPalmStreak = 0
+                palmBridgeDropped = 0
                 palmHoldStartMs = 0L
-                waitingSwipeRelease = false
+                waitingSwipeSettle = false
                 swipeSamples.clear()
                 pointHoldStartMs = 0L
+                consumedStaticPose = HandPose.UNKNOWN
                 resetStaticPose()
             }
-            if (pointerActive && timestampMs - lastHandSeenMs > 1100L) {
+            if (pointerActive && missingMs > 1100L) {
                 pointerActive = false
                 events.add(EngineEvent.PointerHide)
             }
@@ -114,25 +150,65 @@ class GestureDetectorEngine {
 
         val wrist = lm[0]
         val palmSize = dist(wrist, lm[9])
-        val palmX = (lm[0].x() + lm[5].x() + lm[9].x() + lm[17].x()) / 4f
-        val palmY = (lm[0].y() + lm[5].y() + lm[9].y() + lm[17].y()) / 4f
-        val tipX = (lm[8].x() + lm[12].x() + lm[16].x() + lm[20].x()) / 4f
-        val tipY = (lm[8].y() + lm[12].y() + lm[16].y() + lm[20].y()) / 4f
-        val relTipY = tipY - wrist.y()
+        val rawPalmX = (lm[0].x() + lm[5].x() + lm[9].x() + lm[17].x()) / 4f
+        val rawPalmY = (lm[0].y() + lm[5].y() + lm[9].y() + lm[17].y()) / 4f
+        val rawTipX = (lm[8].x() + lm[12].x() + lm[16].x() + lm[20].x()) / 4f
+        val rawTipY = (lm[8].y() + lm[12].y() + lm[16].y() + lm[20].y()) / 4f
 
-        // Anti-random filter: ignore tiny far-away background/face false detections
-        val isActiveSession = swipeArmed || pointerActive
-        if (!isActiveSession && (palmSize < 0.10f || palmX !in 0.06f..0.94f || palmY !in 0.06f..0.94f)) {
+        // Ignore tiny far-background noise while allowing comfortable desk-stand distance (~60-70cm)
+        val isActiveSession = swipeArmed || pointerActive || openPalmStreak >= 2
+        if (!isActiveSession && (palmSize < 0.072f || rawPalmX !in 0.04f..0.96f || rawPalmY !in 0.04f..0.96f)) {
             palmHoldStartMs = 0L
             pointHoldStartMs = 0L
+            openPalmStreak = 0
+            directPalmSamples.clear()
             flickSamples.clear()
             resetStaticPose()
             return events
         }
 
+        if (!hasSmoothed || timestampMs - lastHandSeenMs > 180L) {
+            smoothPalmX = rawPalmX
+            smoothPalmY = rawPalmY
+            smoothTipX = rawTipX
+            smoothTipY = rawTipY
+            hasSmoothed = true
+        } else {
+            val alpha = 0.65f
+            smoothPalmX += alpha * (rawPalmX - smoothPalmX)
+            smoothPalmY += alpha * (rawPalmY - smoothPalmY)
+            smoothTipX += alpha * (rawTipX - smoothTipX)
+            smoothTipY += alpha * (rawTipY - smoothTipY)
+        }
+
         lastHandSeenMs = timestampMs
-        val pose = classifyPose(lm, palmSize)
-        val sample = HandSample(timestampMs, palmX, palmY, tipX, tipY, relTipY)
+        val palmX = smoothPalmX
+        val palmY = smoothPalmY
+        val tipX = smoothTipX
+        val tipY = smoothTipY
+        val relTipY = tipY - wrist.y()
+
+        // Distance-adaptive scale: prevents twitchy false triggers when hand is very close
+        // while making waves effortless when phone sits farther away on a stand.
+        val distanceScale = (palmSize / 0.16f).coerceIn(0.66f, 1.45f)
+
+        val allowTiltedPalm = swipeArmed || openPalmStreak >= 2
+        val pose = classifyPose(lm, palmSize, allowTiltedPalm)
+        val sample = HandSample(timestampMs, palmX, palmY, tipX, tipY, relTipY, palmSize)
+
+        // Track release of previously consumed static pose so holding a pose longer never double-fires
+        if (consumedStaticPose != HandPose.UNKNOWN) {
+            if (pose != consumedStaticPose) {
+                if (consumedPoseReleasedSinceMs == 0L) {
+                    consumedPoseReleasedSinceMs = timestampMs
+                } else if (timestampMs - consumedPoseReleasedSinceMs >= 240L) {
+                    consumedStaticPose = HandPose.UNKNOWN
+                    consumedPoseReleasedSinceMs = 0L
+                }
+            } else {
+                consumedPoseReleasedSinceMs = 0L
+            }
+        }
 
         // Locked via 🤟 -> only listen for 🤟 to unlock
         if (gesturesLocked) {
@@ -144,316 +220,582 @@ class GestureDetectorEngine {
                 swipeArmed = false
                 events.add(EngineEvent.SwipeArmedChanged(false))
             }
-            if (pose == HandPose.I_LOVE_YOU) {
-                if (checkStaticHold(pose, palmX, palmY, timestampMs, staticHoldMs + 150, cooldownMs)) {
-                    events.add(EngineEvent.GestureTriggered(GestureType.I_LOVE_YOU))
-                }
-            } else {
-                resetStaticPose()
+            val unlockTarget = if (pose == HandPose.I_LOVE_YOU) HandPose.I_LOVE_YOU else HandPose.UNKNOWN
+            if (updateStaticHold(pose, unlockTarget, palmX, palmY, timestampMs, staticHoldMs + 100, cooldownMs, distanceScale) == HandPose.I_LOVE_YOU) {
+                events.add(EngineEvent.GestureTriggered(GestureType.I_LOVE_YOU))
             }
             return events
         }
 
-        // ==================== 1. POINTER MODE (☝️ Move, ✊ Click, ✋ Hide) ====================
+        // ==================== 1. POINTER MODE (☝️ Move, ✊/Pinch Click, ✋ Hide) ====================
         if (pointerEnabled) {
             if (pointerActive) {
                 flickSamples.clear()
-                when (pose) {
-                    HandPose.POINTING_UP -> {
-                        pointerClickArmed = true
-                        val px = lm[8].x() * 0.65f + lm[5].x() * 0.35f
-                        val py = lm[8].y() * 0.65f + lm[5].y() * 0.35f
-                        events.add(EngineEvent.PointerMove(px, py))
+                directPalmSamples.clear()
+                openPalmStreak = 0
+
+                val safePalm = palmSize.coerceAtLeast(0.001f)
+                val indexStraight = fingerStraightness(lm, 5, 6, 8)
+                val middleCurled = isFingerCurled(lm, 9, 10, 12)
+                val ringCurled = isFingerCurled(lm, 13, 14, 16)
+                val isPinch = dist(lm[4], lm[8]) < safePalm * 0.33f && middleCurled && ringCurled
+                val isClickPose = pose == HandPose.FIST || pose == HandPose.THUMB_UP || isPinch
+
+                when {
+                    pose == HandPose.OPEN_PALM -> {
+                        pointerExitPalmStreak++
+                        if (pointerExitPalmStreak >= 2) {
+                            pointerActive = false
+                            pointHoldStartMs = 0L
+                            pointerExitPalmStreak = 0
+                            events.add(EngineEvent.PointerHide)
+                        }
                         return events
                     }
-                    HandPose.FIST -> {
-                        if (pointerClickArmed && timestampMs - pointerLastClickMs > 550L) {
+                    isClickPose -> {
+                        pointerExitPalmStreak = 0
+                        if (pointerClickArmed && timestampMs - pointerLastClickMs > 460L) {
                             pointerClickArmed = false
                             pointerLastClickMs = timestampMs
                             events.add(EngineEvent.PointerClick)
                         }
                         return events
                     }
-                    HandPose.OPEN_PALM -> {
-                        pointerActive = false
-                        pointHoldStartMs = 0L
-                        events.add(EngineEvent.PointerHide)
+                    pose == HandPose.POINTING_UP -> {
+                        pointerExitPalmStreak = 0
+                        // Freeze cursor position when index finger starts curling to click so cursor never dives off button!
+                        if (indexStraight >= 0.85f) {
+                            pointerClickArmed = true
+                            val px = lm[5].x() * 0.72f + lm[8].x() * 0.28f
+                            val py = lm[5].y() * 0.72f + lm[8].y() * 0.28f
+                            events.add(EngineEvent.PointerMove(px, py))
+                        }
                         return events
                     }
-                    else -> return events
+                    else -> {
+                        pointerExitPalmStreak = 0
+                        return events
+                    }
                 }
-            } else if (!swipeArmed && pose == HandPose.POINTING_UP) {
-                palmHoldStartMs = 0L
-                flickSamples.clear()
-                resetStaticPose()
-                if (pointHoldStartMs == 0L) {
-                    pointHoldStartMs = timestampMs
-                    pointAnchorX = palmX
-                    pointAnchorY = palmY
-                } else if (hypot(palmX - pointAnchorX, palmY - pointAnchorY) > 0.07f) {
-                    pointHoldStartMs = timestampMs
-                    pointAnchorX = palmX
-                    pointAnchorY = palmY
-                } else if (timestampMs - pointHoldStartMs >= 380L) {
-                    pointerActive = true
-                    pointerClickArmed = true
-                    val px = lm[8].x() * 0.65f + lm[5].x() * 0.35f
-                    val py = lm[8].y() * 0.65f + lm[5].y() * 0.35f
-                    events.add(EngineEvent.PointerMove(px, py))
+            } else if (!swipeArmed) {
+                if (pose == HandPose.POINTING_UP) {
+                    palmHoldStartMs = 0L
+                    openPalmStreak = 0
+                    directPalmSamples.clear()
+                    flickSamples.clear()
+                    resetStaticPose()
+                    pointGraceUntilMs = timestampMs + 130L
+
+                    if (pointHoldStartMs == 0L) {
+                        pointHoldStartMs = timestampMs
+                        pointAnchorX = palmX
+                        pointAnchorY = palmY
+                    } else if (hypot(palmX - pointAnchorX, palmY - pointAnchorY) > 0.095f * distanceScale) {
+                        pointHoldStartMs = timestampMs
+                        pointAnchorX = palmX
+                        pointAnchorY = palmY
+                    } else if (timestampMs - pointHoldStartMs >= 320L) {
+                        pointerActive = true
+                        pointerClickArmed = true
+                        pointerExitPalmStreak = 0
+                        val px = lm[5].x() * 0.72f + lm[8].x() * 0.28f
+                        val py = lm[5].y() * 0.72f + lm[8].y() * 0.28f
+                        events.add(EngineEvent.PointerMove(px, py))
+                    }
+                    return events
+                } else if (pose == HandPose.UNKNOWN && pointHoldStartMs > 0L && timestampMs <= pointGraceUntilMs) {
+                    // Brief 1-2 frame MediaPipe tracking glitch during pointer activation hold
+                    return events
+                } else {
+                    pointHoldStartMs = 0L
                 }
-                return events
-            } else {
-                pointHoldStartMs = 0L
             }
         }
 
-        // ==================== 2. NATURAL WRIST-FLICK UP (úp/khum tay hất mở lên ✋ -> Vuốt lên!) ====================
-        // Matches user's exact gesture: fingers start curled/down (relTipY >= -0.02) and flick UP into open palm (relTipY <= -palmSize*0.6)
+        // Maintain open-palm streak with 1-frame motion-blur bridge
+        if (pose == HandPose.OPEN_PALM) {
+            openPalmStreak++
+            palmBridgeDropped = 0
+        } else if (pose == HandPose.UNKNOWN && openPalmStreak >= 2 && palmBridgeDropped == 0) {
+            palmBridgeDropped = 1
+        } else {
+            openPalmStreak = 0
+            palmBridgeDropped = 0
+            directPalmSamples.clear()
+        }
+
+        // ==================== 2. REFINED IN-FRAME WRIST-FLICK UP (úp/khum tay hất mở cổ tay lên ✋) ====================
         flickSamples.addLast(sample)
-        while (flickSamples.isNotEmpty() && timestampMs - flickSamples.first().timeMs > 650L) {
+        while (flickSamples.isNotEmpty() && timestampMs - flickSamples.first().timeMs > 420L) {
             flickSamples.removeFirst()
         }
 
+        val canTriggerNewGesture = timestampMs - lastTriggerTimeMs >= cooldownMs
         if (pose == HandPose.OPEN_PALM &&
-            relTipY < -palmSize * 0.55f &&
-            timestampMs - lastTriggerTimeMs >= cooldownMs &&
-            !waitingSwipeRelease
+            openPalmStreak >= 2 &&
+            relTipY < -palmSize * 0.62f &&
+            canTriggerNewGesture &&
+            !waitingSwipeSettle &&
+            !isBlockedOppositeRebound(GestureType.WAVE_UP, timestampMs, cooldownMs)
         ) {
-            // Check if within the last 100..650ms the fingertips were folded/pointing down and swept UP!
-            val flickThreshold = (0.22f - sensitivity * 0.012f).coerceIn(0.10f, 0.22f)
-            var maxPrevRelTipY = Float.NEGATIVE_INFINITY
-            var maxPrevTipY = Float.NEGATIVE_INFINITY
+            // Requires hand already inside frame with wrist relatively steady while fingers flip crisply upward.
+            // Prevents accidental triggers when simply raising hand from lap to wave left/right or form ✌️/👍!
+            val flickThreshold = (0.28f - sensitivity * 0.011f).coerceIn(0.15f, 0.27f) * distanceScale
+            var triggeredFlick = false
             for (s in flickSamples) {
                 val dt = timestampMs - s.timeMs
-                if (dt in 80L..650L) {
-                    if (s.relTipY > maxPrevRelTipY) maxPrevRelTipY = s.relTipY
-                    if (s.tipY > maxPrevTipY) maxPrevTipY = s.tipY
+                if (dt in 65L..320L) {
+                    val wasInFrame = s.palmY in 0.12f..0.80f && s.palmX in 0.08f..0.92f
+                    val wasCurledDown = s.relTipY > -s.palmSize * 0.12f
+                    val wristSteady = abs(palmY - s.palmY) <= 0.16f * distanceScale &&
+                        abs(palmX - s.palmX) <= 0.11f * distanceScale
+                    val relDeltaUp = s.relTipY - relTipY
+                    val absTipUp = s.tipY - tipY
+                    if (wasInFrame && wasCurledDown && wristSteady &&
+                        relDeltaUp >= flickThreshold && absTipUp >= flickThreshold * 0.75f
+                    ) {
+                        triggeredFlick = true
+                        break
+                    }
                 }
             }
-            val relDeltaUp = maxPrevRelTipY - relTipY
-            val absTipUp = maxPrevTipY - tipY
 
-            // Trigger if fingertips flipped up relative to wrist (even when wrist stayed still!)
-            if (maxPrevRelTipY > -0.02f && relDeltaUp >= flickThreshold && absTipUp >= flickThreshold * 0.8f) {
-                lastTriggerTimeMs = timestampMs
-                waitingSwipeRelease = true // Lock so lowering hand afterwards NEVER triggers swipe down!
-                swipeArmed = false
-                flickSamples.clear()
-                swipeSamples.clear()
-                palmHoldStartMs = 0L
-                events.add(EngineEvent.SwipeArmedChanged(false))
-                events.add(EngineEvent.GestureTriggered(GestureType.WAVE_UP))
+            if (triggeredFlick) {
+                triggerSwipe(GestureType.WAVE_UP, timestampMs, events)
                 return events
             }
         }
 
-        // ==================== 3. ARMED PALM SWIPE (✋ hold 200ms -> 4-way wave) ====================
+        // ==================== 3. ARMED PALM SWIPE (✋ hold ~165ms -> effortless 4-way wave) ====================
+        val baseWave = (0.19f - sensitivity * 0.010f).coerceIn(0.08f, 0.18f) * distanceScale
+
         if (swipeArmed) {
-            if (timestampMs - swipeArmedAtMs > 1800L) {
+            if (timestampMs - swipeArmedAtMs > 2200L) {
                 swipeArmed = false
                 swipeSamples.clear()
                 events.add(EngineEvent.SwipeArmedChanged(false))
                 return events
             }
 
-            if (pose == HandPose.FIST || pose == HandPose.POINTING_UP || pose == HandPose.VICTORY || pose == HandPose.THUMB_UP) {
-                swipeArmed = false
-                swipeSamples.clear()
-                events.add(EngineEvent.SwipeArmedChanged(false))
+            val isCancelPose = pose == HandPose.FIST || pose == HandPose.POINTING_UP ||
+                pose == HandPose.THUMB_UP || pose == HandPose.I_LOVE_YOU
+            if (isCancelPose) {
+                armedDisarmStreak++
+                if (armedDisarmStreak >= 2) {
+                    swipeArmed = false
+                    armedDisarmStreak = 0
+                    swipeSamples.clear()
+                    events.add(EngineEvent.SwipeArmedChanged(false))
+                }
             } else {
+                armedDisarmStreak = 0
                 swipeSamples.addLast(sample)
-                while (swipeSamples.isNotEmpty() && timestampMs - swipeSamples.first().timeMs > 480L) {
+                while (swipeSamples.isNotEmpty() && timestampMs - swipeSamples.first().timeMs > 460L) {
                     swipeSamples.removeFirst()
                 }
 
-                // Use fingertip+palm blend so even a small wrist wave feels super responsive!
-                val waveThreshold = (0.22f - (sensitivity * 0.014f)).coerceIn(0.08f, 0.20f)
-                if (swipeSamples.size >= 2) {
-                    val latest = swipeSamples.last()
-                    val latestX = latest.tipX * 0.6f + latest.palmX * 0.4f
-                    val latestY = latest.tipY * 0.6f + latest.palmY * 0.4f
-
-                    var bestDx = 0f
-                    var bestDy = 0f
-                    var bestDist = 0f
-                    var bestStartY = 0.5f
-
-                    for (s in swipeSamples) {
-                        val dt = latest.timeMs - s.timeMs
-                        if (dt in 35L..480L) {
-                            val sx = s.tipX * 0.6f + s.palmX * 0.4f
-                            val sy = s.tipY * 0.6f + s.palmY * 0.4f
-                            val dx = latestX - sx
-                            val dy = latestY - sy
-                            val d = hypot(dx, dy)
-                            if (d > bestDist) {
-                                bestDist = d
-                                bestDx = dx
-                                bestDy = dy
-                                bestStartY = sy
-                            }
-                        }
-                    }
-
-                    val absX = abs(bestDx)
-                    val absY = abs(bestDy)
-                    val detected = when {
-                        absY >= waveThreshold && absY > absX * 1.2f -> {
-                            if (bestDy < 0f) {
-                                GestureType.WAVE_UP
-                            } else {
-                                // Anti-drop-down check: intentional swipe down must start in upper/mid frame & require slightly stronger travel
-                                if (bestStartY < 0.62f && absY >= waveThreshold * 1.15f) GestureType.WAVE_DOWN else null
-                            }
-                        }
-                        absX >= waveThreshold && absX > absY * 1.2f ->
-                            if (bestDx < 0f) GestureType.WAVE_LEFT else GestureType.WAVE_RIGHT
-                        else -> null
-                    }
-
-                    if (detected != null) {
-                        lastTriggerTimeMs = timestampMs
-                        swipeArmed = false
-                        waitingSwipeRelease = true
-                        swipeSamples.clear()
-                        flickSamples.clear()
-                        palmHoldStartMs = 0L
-                        events.add(EngineEvent.SwipeArmedChanged(false))
-                        events.add(EngineEvent.GestureTriggered(detected))
-                    }
+                val detected = detectDirectionalWave(
+                    samples = swipeSamples,
+                    threshold = baseWave,
+                    axisRatio = 1.28f,
+                    minSpeed = 0.30f * distanceScale,
+                    minDtMs = 35L,
+                    maxDtMs = 460L,
+                    maxDownStartY = 0.66f
+                )
+                if (detected != null) {
+                    triggerSwipe(detected, timestampMs, events)
+                    return events
                 }
-                return events
             }
         }
 
-        if (pose == HandPose.OPEN_PALM) {
+        // ==================== 4. DIRECT CONTINUOUS OPEN-PALM WAVE (vẫy thẳng bàn tay ✋ không cần dừng chờ) ====================
+        if (!swipeArmed && (pose == HandPose.OPEN_PALM || palmBridgeDropped == 1)) {
+            directPalmSamples.addLast(sample)
+            while (directPalmSamples.isNotEmpty() && timestampMs - directPalmSamples.first().timeMs > 400L) {
+                directPalmSamples.removeFirst()
+            }
+
+            if (openPalmStreak >= 3 && canTriggerNewGesture && !waitingSwipeSettle) {
+                val directThreshold = baseWave * 1.28f
+                val candidate = detectDirectionalWave(
+                    samples = directPalmSamples,
+                    threshold = directThreshold,
+                    axisRatio = 1.42f,
+                    minSpeed = 0.56f * distanceScale,
+                    minDtMs = 70L,
+                    maxDtMs = 390L,
+                    maxDownStartY = 0.55f,
+                    maxUpStartY = 0.82f
+                )
+                if (candidate != null && !isBlockedOppositeRebound(candidate, timestampMs, cooldownMs)) {
+                    triggerSwipe(candidate, timestampMs, events)
+                    return events
+                }
+            }
+        }
+
+        // ==================== 5. ARMING HOLD FOR ✋ OPEN PALM ====================
+        if (pose == HandPose.OPEN_PALM && relTipY < -palmSize * 0.30f) {
             resetStaticPose()
-            if (waitingSwipeRelease) {
-                // Keep ignoring while user lowers hand after a flick/wave
-                if (timestampMs - lastTriggerTimeMs > cooldownMs + 700L) {
-                    waitingSwipeRelease = false
+            if (waitingSwipeSettle) {
+                // Release settle lock once cooldown + return motion finishes, or hand pauses steady
+                if (timestampMs - lastTriggerTimeMs > cooldownMs + 500L) {
+                    waitingSwipeSettle = false
                     palmHoldStartMs = timestampMs
                     palmAnchorX = palmX
                     palmAnchorY = palmY
+                } else if (timestampMs - lastTriggerTimeMs >= cooldownMs) {
+                    if (palmHoldStartMs == 0L) {
+                        palmHoldStartMs = timestampMs
+                        palmAnchorX = palmX
+                        palmAnchorY = palmY
+                    } else if (hypot(palmX - palmAnchorX, palmY - palmAnchorY) > 0.06f * distanceScale) {
+                        palmHoldStartMs = timestampMs
+                        palmAnchorX = palmX
+                        palmAnchorY = palmY
+                    } else if (timestampMs - palmHoldStartMs >= 180L) {
+                        waitingSwipeSettle = false
+                        armPalmSwipe(timestampMs, sample, events)
+                    }
                 }
                 return events
             }
 
-            if (timestampMs - lastTriggerTimeMs < cooldownMs) return events
+            if (!canTriggerNewGesture) return events
 
-            if (palmHoldStartMs == 0L) {
-                palmHoldStartMs = timestampMs
-                palmAnchorX = palmX
-                palmAnchorY = palmY
-            } else if (hypot(palmX - palmAnchorX, palmY - palmAnchorY) > 0.08f) {
-                palmHoldStartMs = timestampMs
-                palmAnchorX = palmX
-                palmAnchorY = palmY
-            } else if (timestampMs - palmHoldStartMs >= 200L) {
-                swipeArmed = true
-                swipeArmedAtMs = timestampMs
-                swipeSamples.clear()
-                swipeSamples.addLast(sample)
-                events.add(EngineEvent.SwipeArmedChanged(true))
+            if (!swipeArmed) {
+                if (palmHoldStartMs == 0L) {
+                    palmHoldStartMs = timestampMs
+                    palmAnchorX = palmX
+                    palmAnchorY = palmY
+                } else if (hypot(palmX - palmAnchorX, palmY - palmAnchorY) > 0.085f * distanceScale) {
+                    palmHoldStartMs = timestampMs
+                    palmAnchorX = palmX
+                    palmAnchorY = palmY
+                } else if (timestampMs - palmHoldStartMs >= 165L) {
+                    armPalmSwipe(timestampMs, sample, events)
+                }
             }
             return events
-        } else {
+        } else if (palmBridgeDropped == 0) {
             palmHoldStartMs = 0L
-            // Once user folds/flips fingers down after a swipe, release lock so they can immediately flick UP again!
-            if (waitingSwipeRelease && timestampMs - lastTriggerTimeMs > 300L) {
-                waitingSwipeRelease = false
+            if (waitingSwipeSettle && timestampMs - lastTriggerTimeMs > 260L) {
+                waitingSwipeSettle = false
             }
         }
 
-        // ==================== 4. STATIC GESTURES (👍 Double Click, ✌️ Click, 🤟 Lock) ====================
-        if (pose == HandPose.THUMB_UP || pose == HandPose.VICTORY || pose == HandPose.I_LOVE_YOU) {
-            val holdReq = if (pose == HandPose.I_LOVE_YOU) staticHoldMs + 150 else staticHoldMs
-            if (checkStaticHold(pose, palmX, palmY, timestampMs, holdReq, cooldownMs)) {
-                val g = when (pose) {
-                    HandPose.THUMB_UP -> GestureType.THUMB_UP
-                    HandPose.VICTORY -> GestureType.VICTORY
-                    HandPose.I_LOVE_YOU -> GestureType.I_LOVE_YOU
-                    else -> null
-                }
-                if (g != null) {
-                    events.add(EngineEvent.GestureTriggered(g))
-                }
-            }
+        // ==================== 6. STATIC GESTURES (👍 Double Click, ✌️ Click, 🤟 Lock) ====================
+        val targetStatic = when (pose) {
+            HandPose.THUMB_UP, HandPose.VICTORY, HandPose.I_LOVE_YOU -> pose
+            else -> HandPose.UNKNOWN
+        }
+        val holdReq = if (currentStaticPose == HandPose.I_LOVE_YOU || targetStatic == HandPose.I_LOVE_YOU) {
+            staticHoldMs + 120
         } else {
-            resetStaticPose()
+            staticHoldMs
+        }
+
+        val triggeredStatic = updateStaticHold(pose, targetStatic, palmX, palmY, timestampMs, holdReq, cooldownMs, distanceScale)
+        if (triggeredStatic != null) {
+            val g = when (triggeredStatic) {
+                HandPose.THUMB_UP -> GestureType.THUMB_UP
+                HandPose.VICTORY -> GestureType.VICTORY
+                HandPose.I_LOVE_YOU -> GestureType.I_LOVE_YOU
+                else -> null
+            }
+            if (g != null) {
+                events.add(EngineEvent.GestureTriggered(g))
+            }
         }
 
         return events
     }
 
-    private fun checkStaticHold(
-        pose: HandPose,
+    private fun armPalmSwipe(timestampMs: Long, sample: HandSample, events: MutableList<EngineEvent>) {
+        swipeArmed = true
+        swipeArmedAtMs = timestampMs
+        armedDisarmStreak = 0
+        swipeSamples.clear()
+        swipeSamples.addLast(sample)
+        events.add(EngineEvent.SwipeArmedChanged(true))
+    }
+
+    private fun triggerSwipe(
+        gesture: GestureType,
+        timestampMs: Long,
+        events: MutableList<EngineEvent>
+    ) {
+        lastTriggerTimeMs = timestampMs
+        lastSwipeGesture = gesture
+        lastSwipeTimeMs = timestampMs
+        val wasArmed = swipeArmed
+        swipeArmed = false
+        armedDisarmStreak = 0
+        waitingSwipeSettle = true
+        openPalmStreak = 0
+        palmBridgeDropped = 0
+        palmHoldStartMs = 0L
+        swipeSamples.clear()
+        directPalmSamples.clear()
+        flickSamples.clear()
+        resetStaticPose()
+        if (wasArmed) {
+            events.add(EngineEvent.SwipeArmedChanged(false))
+        }
+        events.add(EngineEvent.GestureTriggered(gesture))
+    }
+
+    private fun isBlockedOppositeRebound(
+        candidate: GestureType,
+        timestampMs: Long,
+        cooldownMs: Int
+    ): Boolean {
+        val prev = lastSwipeGesture ?: return false
+        if (timestampMs - lastSwipeTimeMs > cooldownMs + 650L) return false
+        return (prev == GestureType.WAVE_LEFT && candidate == GestureType.WAVE_RIGHT) ||
+            (prev == GestureType.WAVE_RIGHT && candidate == GestureType.WAVE_LEFT) ||
+            (prev == GestureType.WAVE_UP && candidate == GestureType.WAVE_DOWN) ||
+            (prev == GestureType.WAVE_DOWN && candidate == GestureType.WAVE_UP)
+    }
+
+    private fun detectDirectionalWave(
+        samples: ArrayDeque<HandSample>,
+        threshold: Float,
+        axisRatio: Float,
+        minSpeed: Float,
+        minDtMs: Long,
+        maxDtMs: Long,
+        maxDownStartY: Float,
+        maxUpStartY: Float = 0.94f
+    ): GestureType? {
+        if (samples.size < 2) return null
+        val latest = samples.last()
+        val latestX = latest.tipX * 0.55f + latest.palmX * 0.45f
+        val latestY = latest.tipY * 0.55f + latest.palmY * 0.45f
+
+        var bestDx = 0f
+        var bestDy = 0f
+        var bestDist = 0f
+        var bestSpeed = 0f
+        var bestStartPalmY = 0.5f
+
+        for (s in samples) {
+            val dt = latest.timeMs - s.timeMs
+            if (dt in minDtMs..maxDtMs) {
+                val sx = s.tipX * 0.55f + s.palmX * 0.45f
+                val sy = s.tipY * 0.55f + s.palmY * 0.45f
+                val dx = latestX - sx
+                val dy = latestY - sy
+                val d = hypot(dx, dy)
+                val speed = d / (dt / 1000f)
+                if (d > bestDist && speed >= minSpeed) {
+                    bestDist = d
+                    bestDx = dx
+                    bestDy = dy
+                    bestSpeed = speed
+                    bestStartPalmY = s.palmY
+                }
+            }
+        }
+
+        if (bestDist < threshold || bestSpeed < minSpeed) return null
+
+        val absX = abs(bestDx)
+        val absY = abs(bestDy)
+        return when {
+            absY >= threshold && absY > absX * axisRatio -> {
+                if (bestDy < 0f) {
+                    if (bestStartPalmY <= maxUpStartY) GestureType.WAVE_UP else null
+                } else {
+                    if (bestStartPalmY <= maxDownStartY && absY >= threshold * 1.12f) GestureType.WAVE_DOWN else null
+                }
+            }
+            absX >= threshold && absX > absY * axisRatio -> {
+                if (bestDx < 0f) GestureType.WAVE_LEFT else GestureType.WAVE_RIGHT
+            }
+            else -> null
+        }
+    }
+
+    private fun updateStaticHold(
+        observedPose: HandPose,
+        targetStatic: HandPose,
         cx: Float,
         cy: Float,
         timestampMs: Long,
         holdMs: Int,
-        cooldownMs: Int
-    ): Boolean {
-        if (timestampMs - lastTriggerTimeMs < cooldownMs) return false
+        cooldownMs: Int,
+        distanceScale: Float = 1f
+    ): HandPose? {
+        if (timestampMs - lastTriggerTimeMs < cooldownMs) return null
 
-        if (pose != currentStaticPose) {
-            currentStaticPose = pose
+        val matchedPose = if (targetStatic != HandPose.UNKNOWN) {
+            targetStatic
+        } else if (observedPose == HandPose.UNKNOWN &&
+            currentStaticPose != HandPose.UNKNOWN &&
+            timestampMs - staticPoseLastSeenMs <= 140L
+        ) {
+            // Grace window: tolerate 1-2 frames of MediaPipe jitter without wiping hold progress!
+            currentStaticPose
+        } else {
+            HandPose.UNKNOWN
+        }
+
+        if (matchedPose == HandPose.UNKNOWN) {
+            resetStaticPose()
+            return null
+        }
+
+        // Prevent re-triggering the exact same static pose until user actually releases it
+        if (matchedPose == consumedStaticPose) {
+            return null
+        }
+
+        if (observedPose == matchedPose) {
+            staticPoseLastSeenMs = timestampMs
+        }
+
+        if (matchedPose != currentStaticPose) {
+            currentStaticPose = matchedPose
+            staticPoseStartMs = timestampMs
+            staticPoseLastSeenMs = timestampMs
+            staticAnchorX = cx
+            staticAnchorY = cy
+            return null
+        }
+
+        val maxDrift = 0.095f * distanceScale
+        val drift = hypot(cx - staticAnchorX, cy - staticAnchorY)
+        if (drift > maxDrift) {
             staticPoseStartMs = timestampMs
             staticAnchorX = cx
             staticAnchorY = cy
-            staticPoseConsumed = false
-            return false
+            return null
+        } else {
+            // Gentle anchor follow so natural hand micro-tremor never accumulates past maxDrift
+            staticAnchorX += 0.15f * (cx - staticAnchorX)
+            staticAnchorY += 0.15f * (cy - staticAnchorY)
         }
 
-        if (hypot(cx - staticAnchorX, cy - staticAnchorY) > 0.055f) {
-            staticPoseStartMs = timestampMs
-            staticAnchorX = cx
-            staticAnchorY = cy
-            return false
-        }
-
-        if (!staticPoseConsumed && timestampMs - staticPoseStartMs >= holdMs.toLong()) {
-            staticPoseConsumed = true
+        if (observedPose == matchedPose && timestampMs - staticPoseStartMs >= holdMs.toLong()) {
+            consumedStaticPose = matchedPose
+            consumedPoseReleasedSinceMs = 0L
             lastTriggerTimeMs = timestampMs
-            return true
+            resetStaticPose()
+            return matchedPose
         }
-        return false
+        return null
     }
 
     private fun resetStaticPose() {
         currentStaticPose = HandPose.UNKNOWN
         staticPoseStartMs = 0L
-        staticPoseConsumed = false
+        staticPoseLastSeenMs = 0L
     }
 
-    private fun classifyPose(lm: List<NormalizedLandmark>, palmSize: Float): HandPose {
+    private fun classifyPose(
+        lm: List<NormalizedLandmark>,
+        palmSize: Float,
+        allowTiltedPalm: Boolean
+    ): HandPose {
         val wrist = lm[0]
         val safePalm = palmSize.coerceAtLeast(0.001f)
 
-        val indexExt = dist(wrist, lm[8]) > dist(wrist, lm[6]) * 1.14f
-        val middleExt = dist(wrist, lm[12]) > dist(wrist, lm[10]) * 1.14f
-        val ringExt = dist(wrist, lm[16]) > dist(wrist, lm[14]) * 1.14f
-        val pinkyExt = dist(wrist, lm[20]) > dist(wrist, lm[18]) * 1.14f
+        val indexExt = isFingerExtended(lm, 5, 6, 8)
+        val middleExt = isFingerExtended(lm, 9, 10, 12)
+        val ringExt = isFingerExtended(lm, 13, 14, 16)
+        val pinkyExt = isFingerExtended(lm, 17, 18, 20)
 
-        val indexCurled = dist(wrist, lm[8]) < dist(wrist, lm[6]) * 1.05f
-        val middleCurled = dist(wrist, lm[12]) < dist(wrist, lm[10]) * 1.05f
-        val ringCurled = dist(wrist, lm[16]) < dist(wrist, lm[14]) * 1.05f
-        val pinkyCurled = dist(wrist, lm[20]) < dist(wrist, lm[18]) * 1.05f
+        val indexCurled = isFingerCurled(lm, 5, 6, 8)
+        val middleCurled = isFingerCurled(lm, 9, 10, 12)
+        val ringCurled = isFingerCurled(lm, 13, 14, 16)
+        val pinkyCurled = isFingerCurled(lm, 17, 18, 20)
 
-        val thumbTipToIndexMcp = dist(lm[4], lm[5])
-        val thumbTipToPinkyMcp = dist(lm[4], lm[17])
-        val thumbIpToPinkyMcp = dist(lm[3], lm[17])
-        val thumbExt = (thumbTipToIndexMcp > safePalm * 0.48f) && (thumbTipToPinkyMcp > thumbIpToPinkyMcp * 1.08f)
+        val thumbStraight = fingerStraightness(lm, 2, 3, 4) > 0.81f
+        val thumbOutFromIndex = dist(lm[4], lm[5]) > safePalm * 0.42f && dist(lm[4], lm[6]) > safePalm * 0.34f
+        val thumbOutFromPalm = dist(lm[4], lm[17]) > dist(lm[3], lm[17]) * 1.05f ||
+            dist(lm[4], lm[9]) > safePalm * 0.52f
+        val thumbExt = thumbStraight && thumbOutFromIndex && thumbOutFromPalm
+
+        // 👍 Thumbs Up: works reliably even when fist is held sideways, while requiring upward thumb to prevent resting-fist false triggers
+        val fourFingersFolded = !indexExt && !middleExt && !ringExt && !pinkyExt &&
+            (if (indexCurled) 1 else 0) + (if (middleCurled) 1 else 0) +
+            (if (ringCurled) 1 else 0) + (if (pinkyCurled) 1 else 0) >= 3
+        val thumbPointingUp = thumbStraight &&
+            lm[4].y() < lm[3].y() - safePalm * 0.05f &&
+            lm[4].y() < lm[5].y() - safePalm * 0.14f &&
+            dist(lm[4], lm[10]) > safePalm * 0.40f
+
+        val extCount = (if (indexExt) 1 else 0) + (if (middleExt) 1 else 0) +
+            (if (ringExt) 1 else 0) + (if (pinkyExt) 1 else 0)
+        val curledCount = (if (indexCurled) 1 else 0) + (if (middleCurled) 1 else 0) +
+            (if (ringCurled) 1 else 0) + (if (pinkyCurled) 1 else 0)
+        val palmUpright = (lm[8].y() + lm[12].y()) * 0.5f < wrist.y() - safePalm * 0.22f
 
         return when {
-            thumbExt && indexExt && pinkyExt && middleCurled && ringCurled -> HandPose.I_LOVE_YOU
-            indexExt && middleExt && ringCurled && pinkyCurled -> HandPose.VICTORY
-            indexExt && middleCurled && ringCurled && pinkyCurled -> HandPose.POINTING_UP
-            indexExt && middleExt && ringExt && pinkyExt -> HandPose.OPEN_PALM
-            indexCurled && middleCurled && ringCurled && pinkyCurled && thumbExt -> HandPose.THUMB_UP
-            indexCurled && middleCurled && ringCurled && pinkyCurled && !thumbExt -> HandPose.FIST
+            thumbExt && indexExt && pinkyExt && middleCurled && ringCurled &&
+                lm[8].y() < lm[5].y() && lm[20].y() < lm[17].y() ->
+                HandPose.I_LOVE_YOU
+
+            indexExt && middleExt && !ringExt && !pinkyExt && (ringCurled || pinkyCurled) &&
+                lm[8].y() < lm[5].y() - safePalm * 0.15f &&
+                lm[12].y() < lm[9].y() - safePalm * 0.15f &&
+                dist(lm[8], lm[12]) > safePalm * 0.19f ->
+                HandPose.VICTORY
+
+            indexExt && middleCurled && ringCurled && pinkyCurled &&
+                lm[8].y() < lm[6].y() && lm[8].y() < lm[5].y() - safePalm * 0.22f ->
+                HandPose.POINTING_UP
+
+            (extCount == 4 || (allowTiltedPalm && extCount >= 3 && curledCount == 0)) && palmUpright ->
+                HandPose.OPEN_PALM
+
+            fourFingersFolded && thumbPointingUp ->
+                HandPose.THUMB_UP
+
+            indexCurled && middleCurled && ringCurled && pinkyCurled ->
+                HandPose.FIST
+
             else -> HandPose.UNKNOWN
         }
+    }
+
+    private fun isFingerExtended(
+        lm: List<NormalizedLandmark>,
+        mcp: Int,
+        pip: Int,
+        tip: Int
+    ): Boolean {
+        val wrist = lm[0]
+        val wristRatio = dist(wrist, lm[tip]) / dist(wrist, lm[pip]).coerceAtLeast(0.0001f)
+        val mcpRatio = dist(wrist, lm[tip]) / dist(wrist, lm[mcp]).coerceAtLeast(0.0001f)
+        val straightness = fingerStraightness(lm, mcp, pip, tip)
+        return wristRatio > 1.11f && mcpRatio > 1.16f && straightness > 0.81f
+    }
+
+    private fun isFingerCurled(
+        lm: List<NormalizedLandmark>,
+        mcp: Int,
+        pip: Int,
+        tip: Int
+    ): Boolean {
+        val wrist = lm[0]
+        val wristRatio = dist(wrist, lm[tip]) / dist(wrist, lm[pip]).coerceAtLeast(0.0001f)
+        val mcpRatio = dist(wrist, lm[tip]) / dist(wrist, lm[mcp]).coerceAtLeast(0.0001f)
+        val straightness = fingerStraightness(lm, mcp, pip, tip)
+        return wristRatio < 1.07f || mcpRatio < 1.08f || straightness < 0.75f
+    }
+
+    private fun fingerStraightness(
+        lm: List<NormalizedLandmark>,
+        mcp: Int,
+        pip: Int,
+        tip: Int
+    ): Float {
+        val len = (dist(lm[mcp], lm[pip]) + dist(lm[pip], lm[tip])).coerceAtLeast(0.0001f)
+        return dist(lm[mcp], lm[tip]) / len
     }
 
     private fun dist(a: NormalizedLandmark, b: NormalizedLandmark): Float {

@@ -160,13 +160,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "AirSwipe v3.2"
+            text = "AirSwipe v3.3"
             textSize = 26f
             setTypeface(null, Typeface.BOLD)
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
         })
         root.addView(TextView(this).apply {
-            text = "Vẫy ✋ chuẩn • Con trỏ ☝️→✊ • Like 👍 • V ✌️ • Giọng nói tức thì"
+            text = "Vẫy ✋ mượt & cân bằng • Chuyển tab TikTok chuẩn • Con trỏ ☝️→✊ • Like 👍 • V ✌️"
             textSize = 13.5f
             setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
             setPadding(0, dp(2), 0, dp(14))
@@ -201,12 +201,12 @@ class MainActivity : AppCompatActivity() {
             card.addView(btnToggleService)
 
             card.addView(TextView(this).apply {
-                text = "Bộ cử chỉ v3.2 (chống nhận nhầm ngẫu nhiên):\n" +
-                    "• Hất lên nhanh: Úp/khum bàn tay rồi hất mở cổ tay lên ✋ (không cần nhấc cả cánh tay) → tự cuộn lên và khóa chống cuộn ngược khi hạ tay.\n• Vẫy 4 hướng: Giơ ✋ giữ nhẹ 0.2s rồi vẫy Lên/Xuống/Trái/Phải.\n" +
-                    "• Con trỏ Pointer: Giơ 1 ngón trỏ ☝️ giữ 0.4s để hiện & di con trỏ → Nắm tay ✊ để Click (xòe ✋ hoặc hạ tay để ẩn).\n" +
-                    "• Giơ ngón cái 👍 (Like): Double Click (Thả tim).\n" +
-                    "• Giơ chữ V ✌️: Click (Chạm giữa màn hình).\n" +
-                    "• Giọng nói tức thì: Hô \"Lướt lên/xuống/trái/phải\", \"Click Tiếp\", \"Bấm Tiếp\", hoặc gọn \"Tiếp\" / \"Trước\"."
+                text = "Bộ cử chỉ v3.3 (tự cân bằng theo khoảng cách tay & chống nhận nhầm):\n" +
+                    "• Vẫy 4 hướng mượt mà: Xòe bàn tay ✋ vẫy thẳng Lên/Xuống/Trái/Phải (hoặc giữ nhẹ 0.17s để vẫy nhẹ), tự chống kích hoạt ngược khi thu tay về.\n" +
+                    "• Hất cổ tay lên: Úp/khum tay trong khung hình rồi hất mở lên ✋ để lướt bài tiếp (không bị nhạy nhầm khi mới đưa tay lên).\n" +
+                    "• TikTok thông minh: Vẫy phải sang Đã follow / Bạn bè, vẫy trái quay lại đúng Đề xuất (không bị bấm nhầm vào Avatar chủ kênh).\n" +
+                    "• Con trỏ Pointer: Giơ 1 ngón trỏ ☝️ giữ 0.3s để di chuột → Nắm tay ✊ hoặc chụm ngón để Click chuẩn không lệch tâm.\n" +
+                    "• Giơ ngón cái 👍 (Like): Thả tim • Giơ chữ V ✌️: Dừng/Phát • Ký hiệu 🤟: Khóa/Mở cử chỉ."
                 textSize = 12.5f
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
                 setPadding(0, dp(10), 0, 0)
