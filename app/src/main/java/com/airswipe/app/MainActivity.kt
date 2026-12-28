@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
@@ -25,6 +26,7 @@ import androidx.core.content.ContextCompat
 import com.airswipe.app.data.AppPreferences
 import com.airswipe.app.data.GestureAction
 import com.airswipe.app.data.GestureType
+import com.airswipe.app.service.AccessibilityHelper
 import com.airswipe.app.service.AirSwipeCameraService
 import com.airswipe.app.service.GestureBridge
 import com.google.android.material.card.MaterialCardView
@@ -38,6 +40,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvLastEvent: TextView
     private lateinit var tvVoiceStatus: TextView
     private lateinit var btnToggleService: Button
+    private lateinit var tvBankModeStatus: TextView
+    private lateinit var btnBankFastToggle: Button
     private lateinit var tvCameraPerm: TextView
     private lateinit var tvMicPerm: TextView
     private lateinit var tvOverlayPerm: TextView
@@ -140,8 +144,18 @@ class MainActivity : AppCompatActivity() {
         tvOverlayPerm.setTextColor(ContextCompat.getColor(this, if (hasOverlayPermission()) R.color.status_on else R.color.text_secondary))
 
         val hasAccess = GestureBridge.accessibilityService != null
-        tvAccessPerm.text = if (hasAccess) "Đã bật" else "Chưa bật (bấm để mở Cài đặt)"
+        tvAccessPerm.text = if (hasAccess) "Đã bật (bấm nếu muốn cài thêm Phím tắt Âm lượng)" else "Đang tắt — Dùng Ngân hàng OK (bấm để bật nhanh)"
         tvAccessPerm.setTextColor(ContextCompat.getColor(this, if (hasAccess) R.color.status_on else R.color.danger))
+
+        if (hasAccess) {
+            tvBankModeStatus.text = "⚠️ Quyền Trợ năng đang BẬT — Bấm nút dưới để gỡ ngay trong 0.1 giây khi cần mở Ngân hàng / VNeID."
+            tvBankModeStatus.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+            btnBankFastToggle.text = "🏦 Tắt ngay Trợ năng (Vào App Ngân hàng)"
+        } else {
+            tvBankModeStatus.text = "✅ Quyền Trợ năng đang TẮT — Mọi app Ngân hàng / VNeID dùng hoàn toàn bình thường!"
+            tvBankModeStatus.setTextColor(ContextCompat.getColor(this, R.color.status_on))
+            btnBankFastToggle.text = "⚡ Bật nhanh Trợ năng & Chạy AirSwipe"
+        }
 
         val batteryOk = isBatteryOptimizationIgnored()
         tvBatteryPerm.text = if (batteryOk) "Đã tối ưu cho chạy nền" else "Nên tắt giới hạn pin (bấm)"
@@ -163,13 +177,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "AirSwipe v3.5"
+            text = "AirSwipe v3.6"
             textSize = 26f
             setTypeface(null, Typeface.BOLD)
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
         })
         root.addView(TextView(this).apply {
-            text = "Cuộn đọc web đúng 1 trang • Vẫy ✋ mượt • Giọng nói tức thì • TikTok thông minh"
+            text = "Bật/Tắt Trợ năng siêu tốc cho Ngân hàng • Vẫy xuống & Cuộn web cực nhạy"
             textSize = 13.5f
             setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
             setPadding(0, dp(2), 0, dp(14))
@@ -204,18 +218,54 @@ class MainActivity : AppCompatActivity() {
             card.addView(btnToggleService)
 
             card.addView(TextView(this).apply {
-                text = "Bộ cử chỉ & Giọng nói v3.5:\n" +
-                    "• Đọc truyện/Web chuẩn từng trang: Tự động hãm quán tính trên trình duyệt, mỗi lần lướt giữ lại 1–2 dòng cuối trang cũ (không bị trôi quá đà).\n" +
-                    "• Giọng nói siêu nhạy: Hô gọn \"Lên\", \"Xuống\", \"Trái\", \"Phải\", \"Tiếp\", \"Trước\", \"Dừng\", \"Tim\" hoặc \"Lướt lên/xuống\", \"Bấm Đề xuất\"...\n" +
-                    "• Vẫy 4 hướng mượt mà: Xòe tay ✋ vẫy thẳng Lên/Xuống/Trái/Phải; trên TikTok chuyển tab Đã follow ↔ Đề xuất chuẩn xác.\n" +
-                    "• Con trỏ Pointer: Giơ ☝️ giữ 0.3s → Nắm ✊ hoặc chụm ngón để Click • 👍 Like • ✌️ Dừng/Phát • 🤟 Khóa/Mở."
+                text = "Điểm mới v3.6:\n" +
+                    "• Tương thích Ngân hàng 1 chạm: Tắt ô AirSwipe trên thanh thông báo (hoặc mở thẳng app Ngân hàng) là tự gỡ luôn quyền Trợ năng trong 0.1 giây không cần vào Cài đặt.\n" +
+                    "• Vẫy xuống & Cuộn web nhạy gấp đôi: Hỗ trợ cả hất/gập cổ tay xuống ✋, cuộn trang web nhanh mượt (0.3s) vẫn giữ đúng 1–2 dòng cuối trang cũ.\n" +
+                    "• Bắt sóng cử chỉ mượt mọi tư thế (kể cả khi nằm nghiêng hoặc cầm máy tầm ngực)."
                 textSize = 12.5f
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
                 setPadding(0, dp(10), 0, 0)
             })
         })
 
-        // 2. Smart Features Card
+        // 2. Banking Mode & Instant Accessibility Toggle Card
+        root.addView(makeSectionTitle("🏦 Chế độ Ngân hàng — Tắt/Bật Trợ năng siêu tốc"))
+        root.addView(makeCard { card ->
+            tvBankModeStatus = TextView(this).apply {
+                textSize = 13.5f
+                setTypeface(null, Typeface.BOLD)
+                setPadding(0, 0, 0, dp(10))
+            }
+            card.addView(tvBankModeStatus)
+
+            btnBankFastToggle = Button(this).apply {
+                setOnClickListener { onBankFastToggleClicked() }
+            }
+            card.addView(btnBankFastToggle)
+
+            addDivider(card)
+            card.addView(makeSwitchRow("Tắt AirSwipe là gỡ luôn Trợ năng (vào Ngân hàng ngay)", prefs.disableAccessibilityOnStop) {
+                prefs.disableAccessibilityOnStop = it
+            })
+            addDivider(card)
+            card.addView(makeSwitchRow("Tự động gỡ Trợ năng ngay khi mở App Ngân hàng / VNeID", prefs.autoDisableOnBankingApps) {
+                prefs.autoDisableOnBankingApps = it
+            })
+            addDivider(card)
+            card.addView(makeSwitchRow("Tự chạy AirSwipe & thoát Cài đặt ngay khi vừa gạt bật Trợ năng", prefs.autoStartOnAccessibilityConnected) {
+                prefs.autoStartOnAccessibilityConnected = it
+            })
+
+            card.addView(TextView(this).apply {
+                text = "💡 Mẹo bật lại trong 1 giây không cần vào Cài đặt:\n" +
+                    "Khi mở mục Trợ năng của AirSwipe, hãy gạt bật thêm dòng \"Phím tắt AirSwipe\" (Giữ 2 nút Âm lượng 3 giây hoặc Nút nổi). Từ đó bạn bật/tắt Trợ năng ở bất cứ đâu chỉ mất 1 giây!"
+                textSize = 12.5f
+                setTextColor(ContextCompat.getColor(context, R.color.primary))
+                setPadding(0, dp(8), 0, 0)
+            })
+        })
+
+        // 3. Smart Features Card
         root.addView(makeSectionTitle("Tính năng thông minh"))
         root.addView(makeCard { card ->
             card.addView(makeSwitchRow("Con trỏ Pointer (Trỏ ☝️ di chuột, Nắm ✊ click)", prefs.pointerModeEnabled) {
@@ -236,16 +286,15 @@ class MainActivity : AppCompatActivity() {
             })
         })
 
-        // 3. Permissions Card
+        // 4. Permissions Card
         root.addView(makeSectionTitle("Quyền cần thiết"))
         root.addView(makeCard { card ->
             tvCameraPerm = addClickableRow(card, "1. Quyền Camera trước") {
                 requestNeededRuntimePermissions()
             }
             addDivider(card)
-            tvAccessPerm = addClickableRow(card, "2. Quyền Trợ năng (giả lập vuốt & đọc chữ để Click)") {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                Toast.makeText(this, "Tìm mục \"AirSwipe\" trong Ứng dụng đã tải xuống và bật lên", Toast.LENGTH_LONG).show()
+            tvAccessPerm = addClickableRow(card, "2. Quyền Trợ năng & Phím tắt bật nhanh") {
+                openFastAccessibilitySettings(autoExitOnConnect = false)
             }
             addDivider(card)
             tvOverlayPerm = addClickableRow(card, "3. Hiển thị trên ứng dụng khác (Con trỏ & báo ✋)") {
@@ -371,8 +420,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (GestureBridge.accessibilityService == null) {
-            Toast.makeText(this, "Hãy bật quyền Trợ năng cho AirSwipe trước", Toast.LENGTH_LONG).show()
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            openFastAccessibilitySettings(autoExitOnConnect = true)
             return
         }
         if (prefs.voiceControlEnabled && !hasMicPermission()) {
@@ -380,6 +428,41 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Hãy cấp thêm quyền Micro để dùng điều khiển giọng nói", Toast.LENGTH_LONG).show()
         }
         AirSwipeCameraService.start(this)
+    }
+
+    private fun onBankFastToggleClicked() {
+        if (GestureBridge.accessibilityService != null) {
+            GestureBridge.disableAccessibilityNow(showResumeNotification = true)
+            Toast.makeText(this, "🏦 Đã tắt Trợ năng ngay — Mở Ngân hàng bình thường!", Toast.LENGTH_SHORT).show()
+            refreshUiState()
+        } else {
+            if (!hasCameraPermission()) {
+                requestNeededRuntimePermissions()
+                Toast.makeText(this, "Cần cấp quyền Camera trước", Toast.LENGTH_SHORT).show()
+                return
+            }
+            openFastAccessibilitySettings(autoExitOnConnect = true)
+        }
+    }
+
+    private fun openFastAccessibilitySettings(autoExitOnConnect: Boolean) {
+        GestureBridge.pendingQuickResumeMs = SystemClock.uptimeMillis()
+        GestureBridge.pendingAutoExitSettings = autoExitOnConnect
+        if (AccessibilityHelper.tryEnableViaSecureSettingsIfGranted(this)) {
+            GestureBridge.pendingAutoExitSettings = false
+            Toast.makeText(this, "⚡ Đã bật Trợ năng & khởi động AirSwipe!", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(
+            this,
+            if (autoExitOnConnect) "Gạt bật AirSwipe — sẽ tự chạy & quay lại ngay!" else "Chọn AirSwipe để bật hoặc gạt thêm Phím tắt Âm lượng",
+            Toast.LENGTH_LONG
+        ).show()
+        try {
+            startActivity(AccessibilityHelper.createHighlightedAccessibilityIntent(this))
+        } catch (_: Exception) {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
     }
 
     private fun showActionPicker(type: GestureType) {

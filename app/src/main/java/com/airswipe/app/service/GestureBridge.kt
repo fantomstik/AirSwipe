@@ -22,6 +22,18 @@ object GestureBridge {
     @Volatile
     var voiceStatusText: String = "Chưa bật"
 
+    @Volatile
+    var pendingQuickResumeMs: Long = 0L
+
+    @Volatile
+    var pendingAutoExitSettings: Boolean = false
+
+    fun disableAccessibilityNow(showResumeNotification: Boolean = true, autoByBank: Boolean = false): Boolean {
+        val service = accessibilityService ?: return false
+        service.disableAccessibilityCleanly(showResumeNotification, autoByBank)
+        return true
+    }
+
     private val listeners = mutableSetOf<() -> Unit>()
 
     fun addStateListener(listener: () -> Unit) {

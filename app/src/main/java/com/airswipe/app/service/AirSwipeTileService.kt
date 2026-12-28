@@ -7,7 +7,9 @@ import android.content.Intent
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import android.widget.Toast
 import com.airswipe.app.TileTrampolineActivity
+import com.airswipe.app.data.AppPreferences
 
 class AirSwipeTileService : TileService() {
 
@@ -30,12 +32,21 @@ class AirSwipeTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
+        val prefs = AppPreferences(this)
+
         if (GestureBridge.isCameraRunning) {
-            AirSwipeCameraService.stop(this)
+            // 1-tap turn OFF: stops Camera & (by default) immediately disables Accessibility so Banking apps work!
+            if (prefs.disableAccessibilityOnStop && GestureBridge.accessibilityService != null) {
+                Toast.makeText(this, "🏦 Đã tắt AirSwipe & Trợ năng (Vào Ngân hàng OK)", Toast.LENGTH_SHORT).show()
+                GestureBridge.disableAccessibilityNow(showResumeNotification = true)
+            } else {
+                AirSwipeCameraService.stop(this)
+            }
             refreshTile(forceInactive = true)
         } else {
-            // Android 14+ requires foreground activity state to launch a camera FGS
+            // Launch fast trampoline: enables directly if possible, or jumps straight to highlighted AirSwipe toggle
             val intent = Intent(this, TileTrampolineActivity::class.java).apply {
+                action = TileTrampolineActivity.ACTION_QUICK_RESUME
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -55,12 +66,15 @@ class AirSwipeTileService : TileService() {
 
     private fun refreshTile(forceInactive: Boolean = false) {
         val tile = qsTile ?: return
-        val active = !forceInactive && GestureBridge.isCameraRunning && !GestureBridge.isPaused
-        tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        val cameraOn = !forceInactive && GestureBridge.isCameraRunning && !GestureBridge.isPaused
+        val a11yOn = !forceInactive && GestureBridge.accessibilityService != null
+
+        tile.state = if (cameraOn) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = "AirSwipe"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when {
-                forceInactive || !GestureBridge.isCameraRunning -> "Đang tắt"
+                forceInactive || (!GestureBridge.isCameraRunning && !a11yOn) -> "Đã tắt (Bank OK)"
+                !GestureBridge.isCameraRunning && a11yOn -> "Chờ bật"
                 GestureBridge.isPaused -> "Tạm dừng"
                 else -> "Đang bật"
             }

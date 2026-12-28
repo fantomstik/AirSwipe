@@ -49,8 +49,10 @@ class AirSwipeCameraService : LifecycleService() {
 
         const val ACTION_START = "com.airswipe.app.ACTION_START"
         const val ACTION_STOP = "com.airswipe.app.ACTION_STOP"
+        const val ACTION_BANK_OFF = "com.airswipe.app.ACTION_BANK_OFF"
         const val ACTION_TOGGLE_PAUSE = "com.airswipe.app.ACTION_TOGGLE_PAUSE"
         const val ACTION_REFRESH_VOICE = "com.airswipe.app.ACTION_REFRESH_VOICE"
+        private const val EXTRA_SKIP_A11Y_DISABLE = "skip_a11y_disable"
 
         fun start(context: Context) {
             val intent = Intent(context, AirSwipeCameraService::class.java).apply {
@@ -59,9 +61,10 @@ class AirSwipeCameraService : LifecycleService() {
             ContextCompat.startForegroundService(context, intent)
         }
 
-        fun stop(context: Context) {
+        fun stop(context: Context, skipAccessibilityDisable: Boolean = false) {
             val intent = Intent(context, AirSwipeCameraService::class.java).apply {
                 action = ACTION_STOP
+                putExtra(EXTRA_SKIP_A11Y_DISABLE, skipAccessibilityDisable)
             }
             context.startService(intent)
         }
@@ -134,7 +137,16 @@ class AirSwipeCameraService : LifecycleService() {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
             ACTION_STOP -> {
-                stopSelfCleanly()
+                val skipA11y = intent.getBooleanExtra(EXTRA_SKIP_A11Y_DISABLE, false)
+                stopSelfCleanly(
+                    disableAccessibility = !skipA11y && prefs.disableAccessibilityOnStop,
+                    showBankResumeNotif = false
+                )
+                return START_NOT_STICKY
+            }
+            ACTION_BANK_OFF -> {
+                Toast.makeText(this, "🏦 Đã tắt Trợ năng — Mở Ngân hàng ngay!", Toast.LENGTH_SHORT).show()
+                stopSelfCleanly(disableAccessibility = true, showBankResumeNotif = true)
                 return START_NOT_STICKY
             }
             ACTION_TOGGLE_PAUSE -> {
@@ -147,6 +159,7 @@ class AirSwipeCameraService : LifecycleService() {
                 return START_NOT_STICKY
             }
             else -> {
+                AccessibilityHelper.cancelBankingResumeNotification(this)
                 startForegroundSafe()
                 if (!GestureBridge.isCameraRunning) {
                     GestureBridge.isCameraRunning = true
@@ -347,7 +360,10 @@ class AirSwipeCameraService : LifecycleService() {
         AirSwipeTileService.requestTileUpdate(this)
     }
 
-    private fun stopSelfCleanly() {
+    private fun stopSelfCleanly(
+        disableAccessibility: Boolean = false,
+        showBankResumeNotif: Boolean = false
+    ) {
         try {
             cameraProvider?.unbindAll()
         } catch (_: Exception) {
@@ -360,10 +376,17 @@ class AirSwipeCameraService : LifecycleService() {
         GestureBridge.isCameraRunning = false
         GestureBridge.isPaused = false
         GestureBridge.isGesturesLocked = false
-        GestureBridge.lastStatusText = "Đang tắt"
+        GestureBridge.lastStatusText = if (disableAccessibility) {
+            "🏦 Đã tắt & gỡ Trợ năng (Vào Ngân hàng OK)"
+        } else {
+            "Đang tắt"
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        if (disableAccessibility) {
+            GestureBridge.disableAccessibilityNow(showResumeNotification = showBankResumeNotif)
+        }
         GestureBridge.notifyStateChanged()
         AirSwipeTileService.requestTileUpdate(this)
-        stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
@@ -427,6 +450,13 @@ class AirSwipeCameraService : LifecycleService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val bankOffIntent = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, AirSwipeCameraService::class.java).apply { action = ACTION_BANK_OFF },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
         val stopIntent = PendingIntent.getService(
             this,
             2,
@@ -434,11 +464,11 @@ class AirSwipeCameraService : LifecycleService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val title = if (GestureBridge.isPaused) "AirSwipe đang tạm dừng" else "AirSwipe v3.5 đang bật"
+        val title = if (GestureBridge.isPaused) "AirSwipe đang tạm dừng" else "AirSwipe v3.6 đang bật"
         val text = if (GestureBridge.isPaused) {
-            "Camera & Mic đã giải phóng. Bấm Tiếp tục để dùng lại."
+            "Camera & Mic đã giải phóng. Bấm 🏦 Tắt dùng Bank để vào Ngân hàng."
         } else {
-            "Cử chỉ tay + Con trỏ + Giọng nói (hô Lướt lên / Click Tiếp...)"
+            "Cử chỉ + Giọng nói • Bấm \"🏦 Tắt dùng Bank\" để gỡ Trợ năng ngay"
         }
         val pauseLabel = if (GestureBridge.isPaused) "Tiếp tục" else "Tạm dừng"
 
@@ -450,6 +480,7 @@ class AirSwipeCameraService : LifecycleService() {
             .setOnlyAlertOnce(true)
             .setContentIntent(openAppIntent)
             .addAction(0, pauseLabel, pauseIntent)
+            .addAction(0, "🏦 Tắt dùng Bank", bankOffIntent)
             .addAction(0, "Tắt hẳn", stopIntent)
             .build()
     }

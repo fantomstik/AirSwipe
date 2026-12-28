@@ -1,8 +1,10 @@
 package com.airswipe.app.service
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
@@ -14,6 +16,8 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
+import androidx.core.content.ContextCompat
+import com.airswipe.app.TileTrampolineActivity
 import com.airswipe.app.data.AppPreferences
 import com.airswipe.app.data.GestureAction
 import java.text.Normalizer
@@ -121,7 +125,74 @@ class AirSwipeAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         prefs = AppPreferences(this)
         GestureBridge.accessibilityService = this
+        AccessibilityHelper.cancelBankingResumeNotification(this)
         GestureBridge.notifyStateChanged()
+        AirSwipeTileService.requestTileUpdate(this)
+
+        val now = SystemClock.uptimeMillis()
+        val isPendingQuickResume = GestureBridge.pendingQuickResumeMs > 0L &&
+            (now - GestureBridge.pendingQuickResumeMs) < 45_000L
+        val shouldAutoExit = isPendingQuickResume && GestureBridge.pendingAutoExitSettings
+        GestureBridge.pendingQuickResumeMs = 0L
+        GestureBridge.pendingAutoExitSettings = false
+
+        val hasCamera = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        if (hasCamera && !GestureBridge.isCameraRunning &&
+            (isPendingQuickResume || prefs.autoStartOnAccessibilityConnected)
+        ) {
+            try {
+                AirSwipeCameraService.start(this)
+            } catch (_: Exception) {
+                try {
+                    startActivity(Intent(this, TileTrampolineActivity::class.java).apply {
+                        action = TileTrampolineActivity.ACTION_START_CAMERA_ONLY
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    })
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        if (shouldAutoExit) {
+            exitSettingsBackToPreviousApp()
+        }
+    }
+
+    private fun exitSettingsBackToPreviousApp() {
+        mainHandler.postDelayed({
+            val fgPkg = rootInActiveWindow?.packageName?.toString().orEmpty()
+            if (fgPkg.contains("settings", ignoreCase = true)) {
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                mainHandler.postDelayed({
+                    val fgPkg2 = rootInActiveWindow?.packageName?.toString().orEmpty()
+                    if (fgPkg2.contains("settings", ignoreCase = true)) {
+                        performGlobalAction(GLOBAL_ACTION_BACK)
+                    }
+                }, 320L)
+            }
+        }, 300L)
+    }
+
+    fun disableAccessibilityCleanly(showResumeNotification: Boolean, autoByBank: Boolean = false) {
+        mainHandler.removeCallbacksAndMessages(null)
+        if (GestureBridge.isCameraRunning) {
+            AirSwipeCameraService.stop(this, skipAccessibilityDisable = true)
+        }
+        if (GestureBridge.accessibilityService === this) {
+            GestureBridge.accessibilityService = null
+        }
+        GestureBridge.lastStatusText = if (autoByBank) {
+            "🏦 Đã tự tắt Trợ năng để dùng Ngân hàng"
+        } else {
+            "🏦 Đã tắt Trợ năng (Sẵn sàng dùng Ngân hàng)"
+        }
+        GestureBridge.notifyStateChanged()
+        AirSwipeTileService.requestTileUpdate(this)
+        if (showResumeNotification) {
+            AccessibilityHelper.postBankingResumeNotification(this, autoByBank)
+        }
+        disableSelf()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -129,6 +200,7 @@ class AirSwipeAccessibilityService : AccessibilityService() {
             GestureBridge.accessibilityService = null
             GestureBridge.notifyStateChanged()
         }
+        AirSwipeTileService.requestTileUpdate(this)
         return super.onUnbind(intent)
     }
 
@@ -138,6 +210,7 @@ class AirSwipeAccessibilityService : AccessibilityService() {
             GestureBridge.accessibilityService = null
             GestureBridge.notifyStateChanged()
         }
+        AirSwipeTileService.requestTileUpdate(this)
         super.onDestroy()
     }
 
@@ -146,6 +219,21 @@ class AirSwipeAccessibilityService : AccessibilityService() {
         val pkg = event.packageName?.toString() ?: ""
         if (pkg.isNotEmpty()) {
             currentPackageName = pkg
+        }
+
+        // Instant auto-disable when opening Vietnamese Banking Apps / VNeID so the user is never blocked
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            ::prefs.isInitialized &&
+            prefs.autoDisableOnBankingApps &&
+            pkg in AccessibilityHelper.VIETNAM_BANKING_PACKAGES
+        ) {
+            Toast.makeText(
+                this,
+                "🏦 AirSwipe: Đã tự tắt Trợ năng để dùng Ngân hàng",
+                Toast.LENGTH_SHORT
+            ).show()
+            disableAccessibilityCleanly(showResumeNotification = true, autoByBank = true)
+            return
         }
 
         // Track manual finger taps / selections on TikTok top feed tabs
@@ -778,15 +866,15 @@ class AirSwipeAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Drags smoothly from y1 to y2, then holds/brakes with a 1px micro-step over 140ms before lifting
-     * so VelocityTracker drops to ~7 px/s (far below Android's fling threshold), eliminating momentum overshoot.
+     * Drags crisply from y1 to y2 (195ms), then holds/brakes with a 1px micro-step over 115ms (>100ms
+     * VelocityTracker horizon) before lifting so fling momentum is 0 px/s without sluggish delay.
      */
     private fun performZeroFlingDrag(
         x: Float,
         y1: Float,
         y2: Float,
-        dragDurationMs: Long = 340L,
-        brakeDurationMs: Long = 140L
+        dragDurationMs: Long = 195L,
+        brakeDurationMs: Long = 115L
     ): Boolean {
         val dragPath = Path().apply {
             moveTo(x, y1)

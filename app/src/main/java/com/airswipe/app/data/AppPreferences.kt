@@ -45,6 +45,18 @@ class AppPreferences(context: Context) {
         get() = prefs.getBoolean("battery_saver_mode", false)
         set(value) = prefs.edit().putBoolean("battery_saver_mode", value).apply()
 
+    var disableAccessibilityOnStop: Boolean
+        get() = prefs.getBoolean("disable_a11y_on_stop", true)
+        set(value) = prefs.edit().putBoolean("disable_a11y_on_stop", value).apply()
+
+    var autoDisableOnBankingApps: Boolean
+        get() = prefs.getBoolean("auto_disable_on_banking", true)
+        set(value) = prefs.edit().putBoolean("auto_disable_on_banking", value).apply()
+
+    var autoStartOnAccessibilityConnected: Boolean
+        get() = prefs.getBoolean("auto_start_on_a11y_connected", true)
+        set(value) = prefs.edit().putBoolean("auto_start_on_a11y_connected", value).apply()
+
     fun getActionFor(type: GestureType): GestureAction {
         val defaultAction = when (type) {
             GestureType.WAVE_UP -> GestureAction.SWIPE_UP
