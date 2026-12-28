@@ -28,8 +28,11 @@ class AirSwipeAccessibilityService : AccessibilityService() {
     companion object {
         private val TIKTOK_PACKAGES = setOf(
             "com.ss.android.ugc.trill",
+            "com.ss.android.ugc.trill.go",
             "com.zhiliaoapp.musically",
-            "com.zhiliaoapp.musically.go"
+            "com.zhiliaoapp.musically.go",
+            "com.tiktok.lite.go",
+            "com.ss.android.ugc.aweme"
         )
         private val AD_WATCH_PACKAGES = TIKTOK_PACKAGES + setOf(
             "com.facebook.katana",
@@ -78,12 +81,68 @@ class AirSwipeAccessibilityService : AccessibilityService() {
         )
         private val AD_BADGE_EXACT = setOf(
             "duoc tai tro",
-            "sponsored",
-            "quang cao",
             "tai tro",
+            "quang cao",
+            "quang ba",
+            "noi dung duoc tai tro",
+            "bai dang duoc tai tro",
+            "bai viet duoc tai tro",
+            "quan he doi tac tra phi",
+            "khuyen mai tra phi",
+            "khuyen mai co tra phi",
+            "co noi dung quang cao",
+            "sponsored",
+            "promoted",
             "paid partnership",
-            "quan he doi tac tra phi"
+            "paid promotion",
+            "sponsored content",
+            "advertisement",
+            "ad",
+            "ads"
         )
+        private val AD_BADGE_CONTAINS = listOf(
+            "duoc tai tro",
+            "quan he doi tac tra phi",
+            "noi dung duoc tai tro",
+            "khuyen mai co tra phi",
+            "khuyen mai tra phi",
+            "co noi dung quang cao",
+            "paid partnership",
+            "paid promotion",
+            "sponsored content"
+        )
+        private val TIKTOK_AD_CTA_EXACT = setOf(
+            "tim hieu them",
+            "cai dat ngay",
+            "tai ngay",
+            "tai xuong ngay",
+            "tai ve ngay",
+            "dang ky ngay",
+            "choi ngay",
+            "lien he ngay",
+            "dat ngay",
+            "dat hang ngay",
+            "nhan uu dai",
+            "truy cap trang web",
+            "ap dung ngay",
+            "nhan bao gia",
+            "mua sam ngay",
+            "xem chi tiet",
+            "learn more",
+            "install now",
+            "download now",
+            "sign up",
+            "play now",
+            "contact us",
+            "book now",
+            "order now",
+            "get offer",
+            "apply now",
+            "visit website",
+            "shop now",
+            "get quote"
+        )
+        private val TOPVIEW_SKIP_REGEX = Regex("^(bo qua|skip)(\\s+quang cao|\\s+ad|\\s*\\d+s?)?$")
 
         private val TIKTOK_FOR_YOU_TABS = setOf("de xuat", "for you")
         private val TIKTOK_FOLLOWING_TABS = setOf("da follow", "dang follow", "following")
@@ -95,6 +154,11 @@ class AirSwipeAccessibilityService : AccessibilityService() {
             "tro choi", "gaming", "the thao", "sports", "thoi trang"
         )
         private val PHOTO_CAROUSEL_REGEX = Regex("^(\\d{1,2})\\s*/\\s*(\\d{1,2})$")
+    }
+
+    private sealed class AdMatch {
+        data class TapSkip(val rect: Rect) : AdMatch()
+        object SwipeSkip : AdMatch()
     }
 
     private data class TikTokTopTab(
@@ -110,11 +174,14 @@ class AirSwipeAccessibilityService : AccessibilityService() {
 
     private lateinit var prefs: AppPreferences
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var lastAdScanMs: Long = 0L
     private var lastAutoSkipMs: Long = 0L
     private var currentPackageName: String = ""
     private var lastKnownTikTokFeedTab: String? = null
     private var lastKnownTikTokTabUpdatedMs: Long = 0L
+
+    private val adScanRunnable = Runnable { runAdScanNow() }
+    private val adFollowupRunnable1 = Runnable { runAdScanNow() }
+    private val adFollowupRunnable2 = Runnable { runAdScanNow() }
 
     private fun rememberTikTokTab(norm: String) {
         lastKnownTikTokFeedTab = norm
@@ -244,34 +311,80 @@ class AirSwipeAccessibilityService : AccessibilityService() {
             trackTikTokTabFromEvent(event)
         }
 
-        // Auto-skip sponsored ads only when AirSwipe is actively running & user enabled the feature
+        // Auto-skip sponsored ads on TikTok / Facebook with trailing + multi-pass scan
+        // (catches ads whose "Được tài trợ" / "Tìm hiểu thêm" badge animates in 0.4-1.4s after scroll!)
         if (!GestureBridge.isCameraRunning || GestureBridge.isPaused) return
         if (!::prefs.isInitialized || !prefs.autoSkipAdsEnabled) return
-        if (currentPackageName !in AD_WATCH_PACKAGES) return
+
+        val livePkg = rootInActiveWindow?.packageName?.toString()?.takeIf { it.isNotBlank() } ?: currentPackageName
+        val isWatchApp = livePkg in AD_WATCH_PACKAGES || pkg in AD_WATCH_PACKAGES
+        if (!isWatchApp) return
+
+        val isScrollOrWindowChange = event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
+            event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        scheduleMultiPassAdScan(includeDelayedFollowups = isScrollOrWindowChange)
+    }
+
+    private fun scheduleMultiPassAdScan(includeDelayedFollowups: Boolean) {
+        mainHandler.removeCallbacks(adScanRunnable)
+        mainHandler.postDelayed(adScanRunnable, 220L)
+        if (includeDelayedFollowups) {
+            mainHandler.removeCallbacks(adFollowupRunnable1)
+            mainHandler.removeCallbacks(adFollowupRunnable2)
+            mainHandler.postDelayed(adFollowupRunnable1, 750L)
+            mainHandler.postDelayed(adFollowupRunnable2, 1450L)
+        }
+    }
+
+    private fun runAdScanNow() {
+        if (!GestureBridge.isCameraRunning || GestureBridge.isPaused) return
+        if (!::prefs.isInitialized || !prefs.autoSkipAdsEnabled) return
 
         val now = SystemClock.uptimeMillis()
-        if (now - lastAdScanMs < 450L) return
-        if (now - lastAutoSkipMs < 1800L) return
-        lastAdScanMs = now
+        if (now - lastAutoSkipMs < 1300L) return
 
-        val root = rootInActiveWindow ?: return
+        val roots = collectWindowRoots()
+        val watchedRoots = roots.filter { it.packageName?.toString() in AD_WATCH_PACKAGES }
+        if (watchedRoots.isEmpty()) return
+
+        val watchedPkg = watchedRoots.first().packageName?.toString() ?: ""
+        val isTikTok = watchedPkg in TIKTOK_PACKAGES
+
         val (screenW, screenH) = getScreenSize()
         if (screenW <= 0 || screenH <= 0) return
 
-        if (containsVisibleAdBadge(root, screenW, screenH)) {
-            lastAutoSkipMs = now
-            mainHandler.postDelayed({
-                if (GestureBridge.isCameraRunning && !GestureBridge.isPaused) {
-                    val (w, h) = getScreenSize()
-                    // Strictly vertical long swipe to jump cleanly past Sponsored ad + photo carousel
-                    performSwipe(w * 0.42f, h * 0.76f, w * 0.42f, h * 0.18f, 220L)
-                    GestureBridge.lastStatusText = "⏭️ Tự lướt qua quảng cáo"
-                    GestureBridge.notifyStateChanged()
-                    if (prefs.showToastFeedback) {
-                        Toast.makeText(this, "⏭️ Tự lướt qua quảng cáo", Toast.LENGTH_SHORT).show()
-                    }
+        // Never auto-swipe if user is typing in Search / Comments or has an EditText open
+        if (hasVisibleTextInput(watchedRoots, screenW, screenH)) return
+
+        val match = detectAdOnScreen(watchedRoots, isTikTok, screenW, screenH) ?: return
+
+        lastAutoSkipMs = now
+        mainHandler.removeCallbacks(adScanRunnable)
+        mainHandler.removeCallbacks(adFollowupRunnable1)
+        mainHandler.removeCallbacks(adFollowupRunnable2)
+
+        when (match) {
+            is AdMatch.TapSkip -> {
+                performTapAt(match.rect.exactCenterX(), match.rect.exactCenterY())
+                GestureBridge.lastStatusText = "⏭️ Đã bấm Bỏ qua quảng cáo"
+                GestureBridge.notifyStateChanged()
+                if (prefs.showToastFeedback) {
+                    Toast.makeText(this, "⏭️ Bỏ qua quảng cáo", Toast.LENGTH_SHORT).show()
                 }
-            }, 260L)
+                scheduleMultiPassAdScan(includeDelayedFollowups = true)
+            }
+            is AdMatch.SwipeSkip -> {
+                // Strictly vertical long swipe along x=0.42w to cleanly jump past Sponsored ad + photo carousel
+                performSwipe(screenW * 0.42f, screenH * 0.78f, screenW * 0.42f, screenH * 0.16f, 210L)
+                GestureBridge.lastStatusText = "⏭️ Tự lướt qua quảng cáo"
+                GestureBridge.notifyStateChanged()
+                if (prefs.showToastFeedback) {
+                    Toast.makeText(this, "⏭️ Tự lướt qua quảng cáo", Toast.LENGTH_SHORT).show()
+                }
+                // Re-check after transition in case TikTok serves two ads back-to-back
+                mainHandler.postDelayed(adFollowupRunnable1, 900L)
+                mainHandler.postDelayed(adFollowupRunnable2, 1650L)
+            }
         }
     }
 
@@ -323,7 +436,7 @@ class AirSwipeAccessibilityService : AccessibilityService() {
             }
         }
 
-        return when (effectiveAction) {
+        val dispatched = when (effectiveAction) {
             // Strictly vertical long stroke along x=0.42w (avoids right-side like/comment buttons & bypasses TikTok photo carousels)
             GestureAction.SWIPE_UP -> performSwipe(w * 0.42f, h * 0.76f, w * 0.42f, h * 0.18f, 210L)
             GestureAction.SWIPE_DOWN -> performSwipe(w * 0.42f, h * 0.24f, w * 0.42f, h * 0.78f, 210L)
@@ -334,6 +447,16 @@ class AirSwipeAccessibilityService : AccessibilityService() {
             GestureAction.DOUBLE_TAP_CENTER -> performDoubleTap(w * 0.5f, h * 0.5f)
             GestureAction.BACK, GestureAction.NONE, GestureAction.TOGGLE_LOCK -> true
         }
+
+        if (dispatched &&
+            (effectiveAction == GestureAction.SWIPE_UP || effectiveAction == GestureAction.SWIPE_DOWN) &&
+            activePkg in AD_WATCH_PACKAGES &&
+            ::prefs.isInitialized &&
+            prefs.autoSkipAdsEnabled
+        ) {
+            scheduleMultiPassAdScan(includeDelayedFollowups = true)
+        }
+        return dispatched
     }
 
     /**
@@ -723,40 +846,161 @@ class AirSwipeAccessibilityService : AccessibilityService() {
         return performTapAt(target.exactCenterX(), target.exactCenterY())
     }
 
-    private fun containsVisibleAdBadge(
-        node: AccessibilityNodeInfo?,
+    private fun hasVisibleTextInput(
+        roots: List<AccessibilityNodeInfo>,
         screenW: Int,
         screenH: Int
     ): Boolean {
-        if (node == null) return false
-
-        val rawText = node.text?.toString() ?: ""
-        val rawDesc = node.contentDescription?.toString() ?: ""
-
-        if (isAdLabel(rawText) || isAdLabel(rawDesc)) {
-            val rect = Rect()
-            node.getBoundsInScreen(rect)
-            // Must be visibly on screen (not off-screen preloaded next video in ViewPager!)
-            val onScreen = rect.width() > 8 && rect.height() > 8 &&
-                rect.centerX() in (screenW * 0.02f).toInt()..(screenW * 0.98f).toInt() &&
-                rect.centerY() in (screenH * 0.10f).toInt()..(screenH * 0.92f).toInt()
-            if (onScreen) return true
+        fun scan(node: AccessibilityNodeInfo?, visited: IntArray): Boolean {
+            if (node == null || visited[0] >= 180) return false
+            visited[0]++
+            if (node.isVisibleToUser && node.isEditable) {
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                if (r.width() > 24 && r.height() > 16 &&
+                    r.centerX() in 0..screenW &&
+                    r.centerY() in 0..screenH
+                ) {
+                    return true
+                }
+            }
+            for (i in 0 until node.childCount) {
+                if (scan(node.getChild(i), visited)) return true
+            }
+            return false
         }
-
-        for (i in 0 until node.childCount) {
-            if (containsVisibleAdBadge(node.getChild(i), screenW, screenH)) return true
-        }
-        return false
+        val visited = intArrayOf(0)
+        return roots.any { scan(it, visited) }
     }
 
-    private fun isAdLabel(raw: String): Boolean {
-        if (raw.isBlank() || raw.length > 30) return false
+    private fun detectAdOnScreen(
+        roots: List<AccessibilityNodeInfo>,
+        isTikTok: Boolean,
+        screenW: Int,
+        screenH: Int
+    ): AdMatch? {
+        var swipeMatch = false
+        var topViewSkipRect: Rect? = null
+
+        // On TikTok, verify we are actually on a feed video screen (top tabs visible) before swiping on CTA buttons,
+        // so we never falsely swipe inside Shop, Inbox, Profile, or Settings screens.
+        val onTikTokHomeFeed = if (isTikTok) findTikTokTopTabs(roots, screenW, screenH).size >= 2 else false
+
+        fun scan(node: AccessibilityNodeInfo?) {
+            if (node == null || topViewSkipRect != null) return
+
+            if (node.isVisibleToUser) {
+                val rawText = node.text?.toString()?.trim() ?: ""
+                val rawDesc = node.contentDescription?.toString()?.trim() ?: ""
+                val viewId = node.viewIdResourceName?.lowercase() ?: ""
+
+                if (rawText.isNotEmpty() || rawDesc.isNotEmpty() || viewId.isNotEmpty()) {
+                    val rect = Rect()
+                    node.getBoundsInScreen(rect)
+                    val onScreen = rect.width() > 8 && rect.height() > 8 &&
+                        rect.centerX() in (screenW * 0.01f).toInt()..(screenW * 0.99f).toInt() &&
+                        rect.centerY() in (screenH * 0.03f).toInt()..(screenH * 0.96f).toInt()
+
+                    if (onScreen) {
+                        // 1. TikTok TopView full-screen splash ad "Bỏ qua" / "Skip" button in top-right
+                        if (isTikTok &&
+                            rect.centerX() >= (screenW * 0.62f).toInt() &&
+                            rect.centerY() in (screenH * 0.03f).toInt()..(screenH * 0.19f).toInt() &&
+                            (isTopViewSkipLabel(rawText) || isTopViewSkipLabel(rawDesc))
+                        ) {
+                            topViewSkipRect = Rect(rect)
+                            return
+                        }
+
+                        // 2. Explicit Sponsored / Ad disclosure badge (works on TikTok feed, full-screen ads & Facebook feed)
+                        val inFeedZone = rect.centerY() in (screenH * 0.08f).toInt()..(screenH * 0.96f).toInt()
+                        if (inFeedZone) {
+                            if (isAdDisclosureLabel(rawText, isTikTok, rect, screenH) ||
+                                isAdDisclosureLabel(rawDesc, isTikTok, rect, screenH) ||
+                                (isTikTok && isTikTokAdViewId(viewId))
+                            ) {
+                                swipeMatch = true
+                            }
+                        }
+
+                        // 3. TikTok wide colored Ad CTA bar ("Tìm hiểu thêm", "Cài đặt ngay", "Tải ngay", etc.)
+                        if (!swipeMatch && isTikTok && onTikTokHomeFeed &&
+                            rect.width() >= (screenW * 0.25f).toInt() &&
+                            rect.height() in (screenH * 0.024f).toInt()..(screenH * 0.115f).toInt() &&
+                            rect.centerX() in (screenW * 0.02f).toInt()..(screenW * 0.85f).toInt() &&
+                            rect.centerY() in (screenH * 0.56f).toInt()..(screenH * 0.95f).toInt() &&
+                            (isTikTokAdCta(rawText) || isTikTokAdCta(rawDesc))
+                        ) {
+                            swipeMatch = true
+                        }
+                    }
+                }
+            }
+
+            for (i in 0 until node.childCount) {
+                scan(node.getChild(i))
+            }
+        }
+
+        roots.forEach { scan(it) }
+        topViewSkipRect?.let { return AdMatch.TapSkip(it) }
+        return if (swipeMatch) AdMatch.SwipeSkip else null
+    }
+
+    private fun isTopViewSkipLabel(raw: String): Boolean {
+        if (raw.isBlank() || raw.length > 22) return false
+        val norm = normalize(raw)
+        return norm.isNotEmpty() && TOPVIEW_SKIP_REGEX.matches(norm)
+    }
+
+    private fun isTikTokAdCta(raw: String): Boolean {
+        if (raw.isBlank() || raw.length > 32) return false
+        val norm = normalize(raw)
+        return norm in TIKTOK_AD_CTA_EXACT
+    }
+
+    private fun isTikTokAdViewId(viewId: String): Boolean {
+        if (viewId.isEmpty()) return false
+        return viewId.contains("ad_tag") ||
+            viewId.contains("ad_label") ||
+            viewId.contains("sponsored_label") ||
+            viewId.contains("ad_cta")
+    }
+
+    private fun isAdDisclosureLabel(
+        raw: String,
+        isTikTok: Boolean,
+        rect: Rect,
+        screenH: Int
+    ): Boolean {
+        if (raw.isBlank() || raw.length > 120) return false
         val norm = normalize(raw)
         if (norm.isEmpty()) return false
-        return norm in AD_BADGE_EXACT ||
-            norm.startsWith("duoc tai tro") ||
-            norm == "ad" ||
-            norm == "ads"
+
+        // Exact short badge match anywhere in feed zone
+        if (norm in AD_BADGE_EXACT) return true
+
+        // Combined SpannableString / separator badge (e.g. "Được tài trợ · Shopee", "Quảng cáo · 2 giờ")
+        if (norm.startsWith("duoc tai tro") ||
+            norm.startsWith("sponsored") ||
+            norm.startsWith("quang cao ") ||
+            norm.startsWith("tai tro ") ||
+            norm.startsWith("promoted ") ||
+            norm.startsWith("paid partnership")
+        ) {
+            return true
+        }
+
+        // Unambiguous disclosure phrases inside lower TikTok metadata area or upper Facebook post header
+        val inMetadataBand = if (isTikTok) {
+            rect.centerY() >= (screenH * 0.52f).toInt()
+        } else {
+            rect.centerY() <= (screenH * 0.45f).toInt()
+        }
+        if (inMetadataBand && AD_BADGE_CONTAINS.any { norm.contains(it) }) {
+            return true
+        }
+        return false
     }
 
     private fun searchNodes(

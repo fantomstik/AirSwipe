@@ -464,7 +464,7 @@ class AirSwipeCameraService : LifecycleService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val title = if (GestureBridge.isPaused) "AirSwipe đang tạm dừng" else "AirSwipe v3.6 đang bật"
+        val title = if (GestureBridge.isPaused) "AirSwipe đang tạm dừng" else "AirSwipe v3.7 đang bật"
         val text = if (GestureBridge.isPaused) {
             "Camera & Mic đã giải phóng. Bấm 🏦 Tắt dùng Bank để vào Ngân hàng."
         } else {

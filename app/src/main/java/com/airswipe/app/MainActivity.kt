@@ -177,13 +177,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "AirSwipe v3.6"
+            text = "AirSwipe v3.7"
             textSize = 26f
             setTypeface(null, Typeface.BOLD)
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
         })
         root.addView(TextView(this).apply {
-            text = "Bật/Tắt Trợ năng siêu tốc cho Ngân hàng • Vẫy xuống & Cuộn web cực nhạy"
+            text = "Tự bỏ qua quảng cáo TikTok đa tầng • Chế độ Ngân hàng 1 chạm • Vẫy ✋ mượt"
             textSize = 13.5f
             setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
             setPadding(0, dp(2), 0, dp(14))
@@ -218,10 +218,10 @@ class MainActivity : AppCompatActivity() {
             card.addView(btnToggleService)
 
             card.addView(TextView(this).apply {
-                text = "Điểm mới v3.6:\n" +
-                    "• Tương thích Ngân hàng 1 chạm: Tắt ô AirSwipe trên thanh thông báo (hoặc mở thẳng app Ngân hàng) là tự gỡ luôn quyền Trợ năng trong 0.1 giây không cần vào Cài đặt.\n" +
-                    "• Vẫy xuống & Cuộn web nhạy gấp đôi: Hỗ trợ cả hất/gập cổ tay xuống ✋, cuộn trang web nhanh mượt (0.3s) vẫn giữ đúng 1–2 dòng cuối trang cũ.\n" +
-                    "• Bắt sóng cử chỉ mượt mọi tư thế (kể cả khi nằm nghiêng hoặc cầm máy tầm ngực)."
+                text = "Điểm mới v3.7:\n" +
+                    "• Tự động bỏ qua quảng cáo TikTok siêu chuẩn: Quét đa nhịp sau mỗi lần lướt, tự bấm \"Bỏ qua\" quảng cáo mở app và tự vuốt qua quảng cáo \"Được tài trợ / Quảng cáo / Tìm hiểu thêm / Cài đặt ngay\".\n" +
+                    "• Chế độ Ngân hàng 1 chạm: Tắt ô AirSwipe (hoặc mở app Ngân hàng) tự gỡ Trợ năng ngay trong 0.1 giây.\n" +
+                    "• Vẫy xuống nhạy gấp đôi & cuộn web đúng 1 trang (giữ lại 1–2 dòng cuối trang cũ)."
                 textSize = 12.5f
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
                 setPadding(0, dp(10), 0, 0)
@@ -277,7 +277,7 @@ class MainActivity : AppCompatActivity() {
                 AirSwipeCameraService.refreshVoice(this)
             })
             addDivider(card)
-            card.addView(makeSwitchRow("Tự lướt qua quảng cáo (Được tài trợ / Sponsored)", prefs.autoSkipAdsEnabled) {
+            card.addView(makeSwitchRow("Tự bỏ qua quảng cáo TikTok / Facebook (Được tài trợ / Bỏ qua / CTA)", prefs.autoSkipAdsEnabled) {
                 prefs.autoSkipAdsEnabled = it
             })
             addDivider(card)
