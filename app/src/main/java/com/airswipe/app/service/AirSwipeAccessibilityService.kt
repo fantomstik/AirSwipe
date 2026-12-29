@@ -154,6 +154,10 @@ class AirSwipeAccessibilityService : AccessibilityService() {
             "tro choi", "gaming", "the thao", "sports", "thoi trang"
         )
         private val PHOTO_CAROUSEL_REGEX = Regex("^(\\d{1,2})\\s*/\\s*(\\d{1,2})$")
+        private val PHOTO_MODE_BADGES = setOf("anh", "photo", "photos", "che do anh", "photo mode")
+        private val TIKTOK_BOTTOM_NAV_LABELS = setOf(
+            "trang chu", "cua hang", "hop thu", "ho so", "home", "shop", "inbox", "profile"
+        )
     }
 
     private sealed class AdMatch {
@@ -172,9 +176,15 @@ class AirSwipeAccessibilityService : AccessibilityService() {
         val total: Int
     )
 
+    private data class PhotoPostAnchor(
+        val signature: String,
+        val anchorY: Int
+    )
+
     private lateinit var prefs: AppPreferences
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastAutoSkipMs: Long = 0L
+    private var lastUserGestureMs: Long = 0L
     private var currentPackageName: String = ""
     private var lastKnownTikTokFeedTab: String? = null
     private var lastKnownTikTokTabUpdatedMs: Long = 0L
@@ -284,7 +294,7 @@ class AirSwipeAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString() ?: ""
-        if (pkg.isNotEmpty()) {
+        if (pkg.isNotEmpty() && pkg != packageName && pkg != "com.android.systemui") {
             currentPackageName = pkg
         }
 
@@ -316,8 +326,7 @@ class AirSwipeAccessibilityService : AccessibilityService() {
         if (!GestureBridge.isCameraRunning || GestureBridge.isPaused) return
         if (!::prefs.isInitialized || !prefs.autoSkipAdsEnabled) return
 
-        val livePkg = rootInActiveWindow?.packageName?.toString()?.takeIf { it.isNotBlank() } ?: currentPackageName
-        val isWatchApp = livePkg in AD_WATCH_PACKAGES || pkg in AD_WATCH_PACKAGES
+        val isWatchApp = currentPackageName in AD_WATCH_PACKAGES || pkg in AD_WATCH_PACKAGES
         if (!isWatchApp) return
 
         val isScrollOrWindowChange = event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
@@ -341,6 +350,12 @@ class AirSwipeAccessibilityService : AccessibilityService() {
         if (!::prefs.isInitialized || !prefs.autoSkipAdsEnabled) return
 
         val now = SystemClock.uptimeMillis()
+        val sinceUserGesture = now - lastUserGestureMs
+        if (sinceUserGesture < 550L) {
+            mainHandler.removeCallbacks(adScanRunnable)
+            mainHandler.postDelayed(adScanRunnable, (550L - sinceUserGesture).coerceAtLeast(120L))
+            return
+        }
         if (now - lastAutoSkipMs < 1300L) return
 
         val roots = collectWindowRoots()
@@ -374,8 +389,8 @@ class AirSwipeAccessibilityService : AccessibilityService() {
                 scheduleMultiPassAdScan(includeDelayedFollowups = true)
             }
             is AdMatch.SwipeSkip -> {
-                // Strictly vertical long swipe along x=0.42w to cleanly jump past Sponsored ad + photo carousel
-                performSwipe(screenW * 0.42f, screenH * 0.78f, screenW * 0.42f, screenH * 0.16f, 210L)
+                // Use safe vertical corridor that clears TikTok photo carousel dot scrubber & bottom badges
+                dispatchVerticalFeedSwipe(isTikTok = isTikTok, swipeUp = true, w = screenW, h = screenH)
                 GestureBridge.lastStatusText = "⏭️ Tự lướt qua quảng cáo"
                 GestureBridge.notifyStateChanged()
                 if (prefs.showToastFeedback) {
@@ -436,10 +451,11 @@ class AirSwipeAccessibilityService : AccessibilityService() {
             }
         }
 
+        lastUserGestureMs = SystemClock.uptimeMillis()
         val dispatched = when (effectiveAction) {
-            // Strictly vertical long stroke along x=0.42w (avoids right-side like/comment buttons & bypasses TikTok photo carousels)
-            GestureAction.SWIPE_UP -> performSwipe(w * 0.42f, h * 0.76f, w * 0.42f, h * 0.18f, 210L)
-            GestureAction.SWIPE_DOWN -> performSwipe(w * 0.42f, h * 0.24f, w * 0.42f, h * 0.78f, 210L)
+            // Safe vertical corridor along x=0.28w (clears TikTok photo carousel dot scrubber, bottom badges & right action rail)
+            GestureAction.SWIPE_UP -> dispatchVerticalFeedSwipe(isTikTok = isTikTok, swipeUp = true, w = w, h = h)
+            GestureAction.SWIPE_DOWN -> dispatchVerticalFeedSwipe(isTikTok = isTikTok, swipeUp = false, w = w, h = h)
             // Safe horizontal coordinates away from right-edge floating action rails
             GestureAction.SWIPE_LEFT -> performSmoothHorizontalSwipe(w * 0.75f, w * 0.20f, h * 0.42f, 210L)
             GestureAction.SWIPE_RIGHT -> performSmoothHorizontalSwipe(w * 0.20f, w * 0.75f, h * 0.42f, 210L)
@@ -570,8 +586,10 @@ class AirSwipeAccessibilityService : AccessibilityService() {
         val minY = (h * 0.035f).toInt()
         val maxY = (h * 0.138f).toInt()
 
+        var visitedNodes = 0
         fun scan(node: AccessibilityNodeInfo?) {
-            if (node == null) return
+            if (node == null || visitedNodes >= 260) return
+            visitedNodes++
             val label = (node.text?.toString()?.takeIf { it.isNotBlank() }
                 ?: node.contentDescription?.toString()?.takeIf { it.isNotBlank() })?.trim()
             if (label != null && label.length in 2..22) {
@@ -817,6 +835,7 @@ class AirSwipeAccessibilityService : AccessibilityService() {
     }
 
     fun performTapAt(x: Float, y: Float): Boolean {
+        lastUserGestureMs = SystemClock.uptimeMillis()
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 50L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
@@ -886,8 +905,10 @@ class AirSwipeAccessibilityService : AccessibilityService() {
         // so we never falsely swipe inside Shop, Inbox, Profile, or Settings screens.
         val onTikTokHomeFeed = if (isTikTok) findTikTokTopTabs(roots, screenW, screenH).size >= 2 else false
 
+        var visitedNodes = 0
         fun scan(node: AccessibilityNodeInfo?) {
-            if (node == null || topViewSkipRect != null) return
+            if (node == null || topViewSkipRect != null || visitedNodes >= 260) return
+            visitedNodes++
 
             if (node.isVisibleToUser) {
                 val rawText = node.text?.toString()?.trim() ?: ""
@@ -1099,14 +1120,135 @@ class AirSwipeAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun performSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long): Boolean {
+    private fun dispatchVerticalFeedSwipe(
+        isTikTok: Boolean,
+        swipeUp: Boolean,
+        w: Int,
+        h: Int
+    ): Boolean {
+        val x = w * 0.28f
+        val y1 = if (swipeUp) h * 0.62f else h * 0.22f
+        val y2 = if (swipeUp) h * 0.14f else h * 0.70f
+        val beforeAnchor = if (isTikTok) captureTikTokPhotoPostAnchor(collectWindowRoots(), w, h) else null
+
+        if (beforeAnchor == null) {
+            return performSwipe(x, y1, x, y2, 180L)
+        }
+
+        return performSwipe(
+            x, y1, x, y2, 180L,
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    mainHandler.postDelayed({
+                        if (!GestureBridge.isCameraRunning || GestureBridge.isPaused) return@postDelayed
+                        val afterAnchor = captureTikTokPhotoPostAnchor(collectWindowRoots(), w, h)
+                        if (afterAnchor != null &&
+                            afterAnchor.signature == beforeAnchor.signature &&
+                            abs(afterAnchor.anchorY - beforeAnchor.anchorY) <= (h * 0.03f).toInt()
+                        ) {
+                            // Inner horizontal PhotoViewPager swallowed stroke #1 to abort settling; fire one recovery swipe
+                            lastUserGestureMs = SystemClock.uptimeMillis()
+                            if (swipeUp) {
+                                performSwipe(w * 0.28f, h * 0.56f, w * 0.28f, h * 0.12f, 170L)
+                            } else {
+                                performSwipe(w * 0.28f, h * 0.24f, w * 0.28f, h * 0.68f, 170L)
+                            }
+                        }
+                    }, 95L)
+                }
+            }
+        )
+    }
+
+    private fun captureTikTokPhotoPostAnchor(
+        roots: List<AccessibilityNodeInfo>,
+        w: Int,
+        h: Int
+    ): PhotoPostAnchor? {
+        var hasPhotoIndicator = false
+        var badgeFallbackAnchor: PhotoPostAnchor? = null
+        var metaAnchor: PhotoPostAnchor? = null
+        var visited = 0
+
+        fun scan(node: AccessibilityNodeInfo?) {
+            if (node == null || visited >= 220) return
+            visited++
+
+            if (node.isVisibleToUser) {
+                val rawText = node.text?.toString()?.trim() ?: ""
+                val rawDesc = node.contentDescription?.toString()?.trim() ?: ""
+                val viewId = node.viewIdResourceName?.lowercase() ?: ""
+
+                if (rawText.isNotEmpty() || rawDesc.isNotEmpty() || viewId.isNotEmpty()) {
+                    val rect = Rect()
+                    node.getBoundsInScreen(rect)
+                    if (rect.width() > 8 && rect.height() > 8) {
+                        val isCounter = rawText.length in 3..7 && PHOTO_CAROUSEL_REGEX.matches(rawText)
+                        val normText = if (rawText.isNotEmpty()) normalize(rawText) else ""
+                        val normDesc = if (rawDesc.isNotEmpty()) normalize(rawDesc) else ""
+
+                        val matchedCounter = isCounter &&
+                            rect.centerY() in (h * 0.12f).toInt()..(h * 0.86f).toInt()
+                        val matchedBadge = (normText in PHOTO_MODE_BADGES || normDesc in PHOTO_MODE_BADGES) &&
+                            rect.width() <= (w * 0.30f).toInt() &&
+                            rect.height() <= (h * 0.07f).toInt() &&
+                            rect.centerY() in (h * 0.52f).toInt()..(h * 0.92f).toInt()
+                        val matchedViewId = viewId.contains("photo_mode") ||
+                            viewId.contains("post_mode") ||
+                            viewId.contains("photo_view_pager") ||
+                            viewId.contains("image_pager") ||
+                            viewId.contains("photo_dot")
+
+                        if (matchedCounter || matchedBadge || matchedViewId) {
+                            hasPhotoIndicator = true
+                            if (badgeFallbackAnchor == null) {
+                                val sig = when {
+                                    matchedBadge -> "photo_badge"
+                                    matchedViewId -> viewId.substringAfterLast('/')
+                                    else -> "photo_counter"
+                                }
+                                badgeFallbackAnchor = PhotoPostAnchor(sig, rect.centerY())
+                            }
+                        }
+
+                        if (metaAnchor == null &&
+                            !isCounter &&
+                            normText.length >= 3 &&
+                            normText !in PHOTO_MODE_BADGES &&
+                            normText !in TIKTOK_BOTTOM_NAV_LABELS &&
+                            rect.centerY() in (h * 0.66f).toInt()..(h * 0.90f).toInt() &&
+                            rect.centerX() < (w * 0.78f).toInt()
+                        ) {
+                            metaAnchor = PhotoPostAnchor(normText.take(32), rect.centerY())
+                        }
+                    }
+                }
+            }
+
+            for (i in 0 until node.childCount) {
+                scan(node.getChild(i))
+            }
+        }
+
+        roots.forEach { scan(it) }
+        return if (hasPhotoIndicator) (metaAnchor ?: badgeFallbackAnchor) else null
+    }
+
+    private fun performSwipe(
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        durationMs: Long,
+        callback: GestureResultCallback? = null
+    ): Boolean {
         val path = Path().apply {
             moveTo(x1, y1)
             lineTo(x2, y2)
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return dispatchGesture(gesture, null, null)
+        return dispatchGesture(gesture, callback, null)
     }
 
     /**
@@ -1164,6 +1306,7 @@ class AirSwipeAccessibilityService : AccessibilityService() {
     }
 
     private fun performDoubleTap(x: Float, y: Float): Boolean {
+        lastUserGestureMs = SystemClock.uptimeMillis()
         val path1 = Path().apply { moveTo(x, y) }
         val path2 = Path().apply { moveTo(x, y) }
         val stroke1 = GestureDescription.StrokeDescription(path1, 0L, 45L)

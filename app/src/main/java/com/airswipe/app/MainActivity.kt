@@ -177,7 +177,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "AirSwipe v3.7"
+            text = "AirSwipe v3.8"
             textSize = 26f
             setTypeface(null, Typeface.BOLD)
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
@@ -218,10 +218,10 @@ class MainActivity : AppCompatActivity() {
             card.addView(btnToggleService)
 
             card.addView(TextView(this).apply {
-                text = "Điểm mới v3.7:\n" +
-                    "• Tự động bỏ qua quảng cáo TikTok siêu chuẩn: Quét đa nhịp sau mỗi lần lướt, tự bấm \"Bỏ qua\" quảng cáo mở app và tự vuốt qua quảng cáo \"Được tài trợ / Quảng cáo / Tìm hiểu thêm / Cài đặt ngay\".\n" +
-                    "• Chế độ Ngân hàng 1 chạm: Tắt ô AirSwipe (hoặc mở app Ngân hàng) tự gỡ Trợ năng ngay trong 0.1 giây.\n" +
-                    "• Vẫy xuống nhạy gấp đôi & cuộn web đúng 1 trang (giữ lại 1–2 dòng cuối trang cũ)."
+                text = "Điểm mới v3.8:\n" +
+                    "• Sửa triệt để lỗi vẫy lên không qua bài mới khi gặp chuỗi ảnh TikTok: dời luồng vuốt sang hành lang sạch (0.28w, 0.62h → 0.14h) né hoàn toàn thanh chấm trượt ảnh, tự bù nhịp nếu chuỗi ảnh đang tự lướt ngang & khóa quét quảng cáo khi đang vuốt.\n" +
+                    "• Tự động bỏ qua quảng cáo TikTok siêu chuẩn: quét đa nhịp sau mỗi lần lướt, tự bấm \"Bỏ qua\" quảng cáo mở app và tự vuốt qua quảng cáo.\n" +
+                    "• Chế độ Ngân hàng 1 chạm & cuộn web đúng 1 trang (giữ lại 1–2 dòng cuối trang cũ)."
                 textSize = 12.5f
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
                 setPadding(0, dp(10), 0, 0)
